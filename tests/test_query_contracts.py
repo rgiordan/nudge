@@ -18,7 +18,8 @@ from nudge.sensitivity.snapshot import FittedSnapshot
 def _dispatch_model(n=5):
     configure()
     design = SimpleNamespace(n_obs=n, p=2, q=3, weights=np.ones(n), offset=np.zeros(n), labels=None,
-                             response=SimpleNamespace(binomial_trials_from_weights=False),
+                             response=SimpleNamespace(binomial_trials_from_weights=False,
+                                                      y=np.zeros(n), trials=np.ones(n)),
                              random_effects=SimpleNamespace(apply_lambda=lambda theta, u: u))
     snapshot = FittedSnapshot(FittedState(beta=np.zeros(2), u=np.zeros(3), theta=np.zeros(1)),
                               design, None, SimpleNamespace(name="poisson"), n_agq=1)
@@ -30,7 +31,7 @@ def test_trial_count_weight_policy_is_enforced_at_every_public_query():
     model = _dispatch_model()
     model._baseline.snapshot.family.name = "binomial"
     model.design.response.binomial_trials_from_weights = True
-    target = model.custom_target(lambda beta, *args: beta[0], label="beta")
+    target = model.custom_target(lambda v: v["beta"][0], label="beta")
     weights = np.ones((1, 5))
     queries = (
         lambda: model.change(weight_deltas={0: -.1}),
@@ -61,7 +62,7 @@ def test_trial_count_weight_policy_is_enforced_at_every_public_query():
 
 def test_state_sensitivity_rejects_ambiguous_queries():
     model = _dispatch_model()
-    target = model.custom_target(lambda beta, *args: beta[0], label="beta")
+    target = model.custom_target(lambda v: v["beta"][0], label="beta")
     directions = np.ones((2, 5))
     with pytest.raises(ValueError, match="directions"):
         model.sensitivity(rows=[0], directions=directions)
@@ -84,9 +85,10 @@ def test_derivative_series_shapes_factorials_direct_inputs_and_copies(monkeypatc
     model = _dispatch_model()
     velocity = jnp.array([.2, -.1, .3, .4, .5, .6])
 
-    def coordinates(baseline, dw, do, *, order):
-        np.testing.assert_array_equal(dw, [-.2, 0, 0, 0, 0])
-        np.testing.assert_array_equal(do, [0, .3, 0, 0, 0])
+    def coordinates(baseline, directions, *, order):
+        np.testing.assert_array_equal(directions["weights"], [-.2, 0, 0, 0, 0])
+        np.testing.assert_array_equal(directions["offsets"], [0, .3, 0, 0, 0])
+        np.testing.assert_array_equal(directions["responses"], 0.)
         return jnp.zeros((order, 6)).at[0].set(velocity)
 
     monkeypatch.setattr(FittedBaseline, "directional_derivatives", coordinates)
@@ -96,8 +98,8 @@ def test_derivative_series_shapes_factorials_direct_inputs_and_copies(monkeypatc
     class Output:
         intercept: float = 0.
 
-        def __call__(self, beta, u, theta, b, weights, offsets):
-            return self.intercept + jnp.exp(beta[0]) + weights[0] * offsets[1]
+        def __call__(self, values):
+            return self.intercept + jnp.exp(values["beta"][0]) + values["weights"][0] * values["offsets"][1]
 
     # A pure callable object need not be hashable for the public target API.
     target = model.custom_target(Output(), label="exp(beta)+direct inputs")
@@ -139,11 +141,11 @@ def test_derivative_series_shapes_factorials_direct_inputs_and_copies(monkeypatc
 def test_public_queries_reject_wrong_types_and_foreign_owners_before_execution():
     model, other = _dispatch_model(), _dispatch_model()
     with pytest.raises(ValueError, match="Target"):
-        nudge.compute_scalar_sensitivity(model, lambda beta, *args: beta[0])
+        nudge.compute_scalar_sensitivity(model, lambda v: v["beta"][0])
     local = model.offset_change(rows=[0], add=.1)
     foreign = other.offset_change(rows=[0], add=.1)
-    target = model.custom_target(lambda beta, *args: beta[0], label="local")
-    foreign_target = other.custom_target(lambda beta, *args: beta[0], label="foreign")
+    target = model.custom_target(lambda v: v["beta"][0], label="local")
+    foreign_target = other.custom_target(lambda v: v["beta"][0], label="foreign")
     queries = (
         lambda: nudge.compute_scalar_sensitivity(model, foreign_target),
         lambda: nudge.TargetCurvature(model, foreign_target),
@@ -177,7 +179,7 @@ def test_change_batch_queries_reject_conflicting_and_empty_inputs():
     model = _dispatch_model()
     changes = [model.offset_change(rows=[0], add=0.)]
     directions = np.zeros((1, model.design.n_obs))
-    target = model.custom_target(lambda beta, *args: beta[0], label="beta")
+    target = model.custom_target(lambda v: v["beta"][0], label="beta")
     query = nudge.TargetCurvature(model, target)
     for call in (
         lambda: nudge.compute_directional_sensitivity(model, directions, changes=changes),
@@ -206,7 +208,7 @@ def test_zero_paths_preserve_domain_validation_and_skip_unused_derivatives(monke
     import nudge.sensitivity.target_projection as numeric_targets
     model = _dispatch_model()
     monkeypatch.setattr(FittedBaseline, "directional_derivatives",
-                        lambda baseline, dw, do, order: jnp.zeros((order, 6)))
+                        lambda baseline, directions, order: jnp.zeros((order, 6)))
     monkeypatch.setattr(numeric_targets, "prepare_series_projection",
                         lambda *args: pytest.fail("zero change traced a constant polynomial path"))
     monkeypatch.setattr(numeric_targets.jax, "grad",
@@ -216,7 +218,7 @@ def test_zero_paths_preserve_domain_validation_and_skip_unused_derivatives(monke
     monkeypatch.setattr(FittedBaseline, "solve", lambda *args:
                         pytest.fail("zero mixed direction solved for full state responses"))
     change = model.offset_change(rows=[0], add=0.)
-    valid = model.custom_target(lambda beta, *args: jnp.exp(beta[0]), label="valid")
+    valid = model.custom_target(lambda v: jnp.exp(v["beta"][0]), label="valid")
     for target in (None, valid):
         result = model.derivatives(change, order=8, target=target)
         assert result.order == 8
@@ -306,13 +308,13 @@ def test_callable_composition_nesting_constants_ownership_and_domains(monkeypatc
     model = _dispatch_model()
     evaluations = []
 
-    def a_value(beta, *args):
+    def a_value(values):
         evaluations.append("a")
-        return jnp.exp(beta[0])
+        return jnp.exp(values["beta"][0])
 
-    def b_value(beta, *args):
+    def b_value(values):
         evaluations.append("b")
-        return beta[1] + 2
+        return values["beta"][1] + 2
 
     a = model.custom_target(a_value, label="a")
     b = model.custom_target(b_value, label="b")
@@ -330,7 +332,7 @@ def test_callable_composition_nesting_constants_ownership_and_domains(monkeypatc
     assert "_derivatives" not in a.__dict__ and "_derivatives" not in unprepared.__dict__
     assert evaluations == ["a", "b"]
     assert nested.label == "named" and nested._owner is model
-    foreign = _dispatch_model().custom_target(lambda beta, *args: beta[0], label="foreign")
+    foreign = _dispatch_model().custom_target(lambda v: v["beta"][0], label="foreign")
     with pytest.raises(ValueError, match="Target.*this prepared model"):
         model.combine(lambda x, y: x + y, a, foreign, label="foreign")
     with pytest.raises(ValueError, match="at least one Target"):
@@ -377,7 +379,7 @@ def test_scalar_curvature_includes_direct_weight_and_offset_terms(monkeypatch):
     monkeypatch.setattr(FittedBaseline, "equations", lambda baseline, *args: jnp.zeros(6))
     monkeypatch.setattr(FittedBaseline, "solve_transpose", lambda baseline, rhs: rhs)
     explicit = model.custom_target(
-        lambda beta, u, theta, b, w, o: .3 * (w @ w) + .2 * (w @ o) + .4 * (o @ o),
+        lambda v: .3 * (v["weights"] @ v["weights"]) + .2 * (v["weights"] @ v["offsets"]) + .4 * (v["offsets"] @ v["offsets"]),
         label="input polynomial")
     dw, do = np.zeros((k, n)), np.zeros((k, n))
     dw[0, 0], dw[1, 2], dw[2, 3] = -.1, -.2, .04
@@ -386,9 +388,10 @@ def test_scalar_curvature_includes_direct_weight_and_offset_terms(monkeypatch):
     dw[8], do[8] = dw[1], do[1]
     dw[-1], do[-1] = dw[0], do[0]
     response_batches_used = []
-    def polynomial_response(baseline, *, weight_directions=None, offset_directions=None):
-        supplied = weight_directions if weight_directions is not None else offset_directions
-        assert supplied is not None
+    def polynomial_response(baseline, indices=None, *, index_input="weights", directions=None):
+        assert indices is None and directions
+        assert set(directions) <= {"weights", "offsets"}
+        supplied = next(iter(directions.values()))
         jax.debug.callback(lambda batch: response_batches_used.append(len(batch)), supplied, ordered=True)
         return jnp.zeros((6, len(supplied)))
     monkeypatch.setattr(response_batches, "first_state_derivatives", polynomial_response)

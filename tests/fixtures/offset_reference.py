@@ -50,7 +50,7 @@ def dense_offset_equation(prepared):
     def random_effects(Psi):
         return covariance_factor(Psi[p + q:]) @ Psi[p:p + q]
 
-    def terms(a, c, offset, w):
+    def terms(a, c, offset, w, y=y):
         beta, u, theta = (c[:p], a, c[p:]) if nagq1 else (a[:p], a[p:], c)
         B = Z @ covariance_factor(theta)
         eta = X @ beta + B @ u + offset
@@ -70,29 +70,33 @@ def dense_offset_equation(prepared):
         correction = jnp.linalg.slogdet(H)[1]
         return D, correction
 
-    def conditional(a, c, offset, w):
-        return terms(a, c, offset, w)[0]
+    def conditional(a, c, offset, w, y):
+        return terms(a, c, offset, w, y)[0]
 
-    def correction(a, c, offset, w):
-        return terms(a, c, offset, w)[1]
+    def correction(a, c, offset, w, y):
+        return terms(a, c, offset, w, y)[1]
 
-    def outer_base(a, c, offset, w):
-        D = conditional(a, c, offset, w)
+    def outer_base(a, c, offset, w, y):
+        D = conditional(a, c, offset, w, y)
         return dof * jnp.log(D / dof) if gaussian else D
 
-    def equation(Psi, offset, weights=None):
+    def equation(Psi, offset, weights=None, responses=None):
+        # responses: model-frame response, binomial successes with trials fixed.
         w = w0 if weights is None else weights
+        r = y if responses is None else responses
         beta, u, theta = Psi[:p], Psi[p:p + q], Psi[p + q:]
         a, c = (u, jnp.concatenate([beta, theta])) if nagq1 else (jnp.concatenate([beta, u]), theta)
         inner_grad = jax.grad(conditional, argnums=0)
-        g = inner_grad(a, c, offset, w)
-        P = (jax.grad(outer_base, 1)(a, c, offset, w)
-             + jax.grad(correction, 1)(a, c, offset, w))
+        g = inner_grad(a, c, offset, w, r)
+        P = (jax.grad(outer_base, 1)(a, c, offset, w, r)
+             + jax.grad(correction, 1)(a, c, offset, w, r))
         if not gaussian:
-            K = jax.jacfwd(inner_grad, 0)(a, c, offset, w)
-            E = jax.jacfwd(inner_grad, 1)(a, c, offset, w)
+            K = jax.jacfwd(inner_grad, 0)(a, c, offset, w, r)
+            E = jax.jacfwd(inner_grad, 1)(a, c, offset, w, r)
             inner_outer = -jnp.linalg.solve(K, E)
-            P = P + jax.grad(correction, 0)(a, c, offset, w) @ inner_outer
+            P = P + jax.grad(correction, 0)(a, c, offset, w, r) @ inner_outer
         return jnp.concatenate([g, P])
+
+    equation.responses = y
 
     return equation, random_effects

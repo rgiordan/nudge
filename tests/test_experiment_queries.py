@@ -19,22 +19,26 @@ def test_dense_changes_share_sparse_semantics_and_copy_directions():
     dense = model.change(weight_deltas=dw, offset_deltas=do)
     sparse = model.change(weight_deltas={0: -.2}, offset_deltas={1: .3})
     dw[0] = 100
-    for actual, expected in zip(dense.directions(), sparse.directions(), strict=True):
+    assert list(dense.directions()) == ["weights", "offsets", "responses"]
+    for (name, actual), (other, expected) in zip(dense.directions().items(), sparse.directions().items(),
+                                                 strict=True):
+        assert name == other
         np.testing.assert_array_equal(actual, expected)
         actual[:] = 100
-    np.testing.assert_array_equal(dense.directions()[0], [-.2, 0, 0, 0, 0])
-    np.testing.assert_array_equal(model.change(offset_deltas=np.zeros(5)).directions(), np.zeros((2, 5)))
+    np.testing.assert_array_equal(dense.directions()["weights"], [-.2, 0, 0, 0, 0])
+    for value in model.change(offset_deltas=np.zeros(5)).directions().values():
+        np.testing.assert_array_equal(value, np.zeros(5))
 
 
 @pytest.mark.parametrize('keep', [.2, 1e-8])
 def test_weight_change_preserves_exact_requested_endpoint(keep):
     model = _dispatch_model()
     change = model.weight_change(rows=[0, 3], keep=keep)
-    weights, offsets = change.inputs()
+    weights = change.inputs()["weights"]
     np.testing.assert_array_equal(weights, [keep, 1., 1., keep, 1.])
     weights[:] = 100
-    assert change.inputs()[0][0] == keep
-    target = model.custom_target(lambda beta, u, theta, b, w, o: w[0], label='raw weight')
+    assert change.inputs()["weights"][0] == keep
+    target = model.custom_target(lambda v: v["weights"][0], label='raw weight')
     assert model.evaluate(target, change=change) == keep
 
 
@@ -50,13 +54,13 @@ def test_dense_changes_preserve_fixed_trial_weight_policy():
     model.design.response.binomial_trials_from_weights = True
     with pytest.raises(ValueError, match='trial-count weights'):
         model.change(weight_deltas=[-.1, 0, 0, 0, 0])
-    np.testing.assert_array_equal(model.change(weight_deltas=np.zeros(5)).directions()[0], np.zeros(5))
+    np.testing.assert_array_equal(model.change(weight_deltas=np.zeros(5)).directions()["weights"], np.zeros(5))
     model.change(offset_deltas=np.ones(5))
 
 
 def test_evaluate_refitted_target_includes_changed_inputs_without_derivative_queries(monkeypatch):
     model = _dispatch_model()
-    target = model.custom_target(lambda beta, u, theta, b, w, o: beta[0] + jnp.sum(b) + w[0]*o[1], label='joint')
+    target = model.custom_target(lambda v: v["beta"][0] + jnp.sum(v["b"]) + v["weights"][0]*v["offsets"][1], label='joint')
     change = model.change(weight_deltas={0: -.2}, offset_deltas={1: .3})
     fit = SimpleNamespace(state=FittedState(beta=np.array([2., 0.]), u=np.array([1., 2., 3.]), theta=np.array([.5])))
     monkeypatch.setattr(type(model._baseline), 'solve', lambda *a, **k: pytest.fail('evaluation prepared derivatives'))
@@ -76,8 +80,9 @@ def test_curvature_diagonal_preserves_order_duplicates_and_bounded_batches():
     query.n, query.batch_size = 5, 2
     query._snapshot = _dispatch_model()._baseline.snapshot
     batches = []
-    def evaluate(*, weight_directions):
-        batch = weight_directions
+    def evaluate(directions):
+        assert set(directions) == {"weights"}
+        batch = directions["weights"]
         batches.append(np.asarray(batch))
         return batch.sum(axis=1), (batch**2) @ jnp.arange(1., 6.)
     query._query = evaluate
@@ -105,8 +110,8 @@ def test_change_directions_are_packed_only_as_each_batch_runs(monkeypatch):
         expanded.append(change)
         return directions(change)
     monkeypatch.setattr(Change, 'directions', expand)
-    def respond(**inputs):
-        count = len(inputs['offset_directions'])
+    def respond(*, directions, **kwargs):
+        count = len(directions['offsets'])
         assert len(expanded) <= count
         expanded.clear()
         return np.ones((6, count)), np.ones((3, count))
@@ -116,8 +121,8 @@ def test_change_directions_are_packed_only_as_each_batch_runs(monkeypatch):
     assert not expanded
     batch_sizes = []
     def second(inputs, other):
-        batch_sizes.append(len(inputs['offset_directions']))
-        first = respond(**inputs)
+        batch_sizes.append(len(inputs['offsets']))
+        first = respond(directions=inputs)
         return first, first, first
     monkeypatch.setattr(FittedBaseline, '_second_order_response', property(lambda _: second))
     result = model.derivatives(changes, order=2)
@@ -125,13 +130,13 @@ def test_change_directions_are_packed_only_as_each_batch_runs(monkeypatch):
     np.testing.assert_array_equal(result.second.beta, np.ones((5, 2)))
     assert result.other_first is result.first
     assert not expanded
-    target = model.custom_target(lambda beta, *args: beta[0], label='beta')
+    target = model.custom_target(lambda v: v["beta"][0], label='beta')
     with pytest.raises(ValueError, match='order=2'):
         model.derivatives(changes, order=1)
     with pytest.raises(ValueError, match='no target'):
         model.derivatives(changes, order=2, target=target)
     query = nudge.TargetCurvature(model, target, batch_size=2)
-    query._query = lambda **inputs: (respond(**inputs)[0][0], np.zeros(2))
+    query._query = lambda inputs: (respond(directions=inputs)[0][0], np.zeros(2))
     np.testing.assert_array_equal(query.evaluate(changes=changes)[0], np.ones(5))
 
 

@@ -33,6 +33,17 @@ random-effect level identities. Formula offsets and offsets supplied outside
 an imported formula are retained. Each refit starts independently; explicit
 `start_beta=None` or `start_theta=None` omits that start. A per-fit `control=`
 overrides the captured control; explicit `None` uses lme4 defaults.
+A change with response deltas writes the changed response into a copy of the
+source data. This requires the formula response to be a numeric data column,
+or `cbind(successes, failures)` of two columns for binomial models (trials
+stay fixed); transformed responses such as `log(y)` are rejected.
+Binomial and Poisson response refits use a copy of the family whose `aic`
+uses `lgamma`, because lme4's built-in `aic` is infinite (Poisson) or rounds
+the counts (binomial) at non-integer counts, which stalls or distorts the fit.
+At integer counts it matches the standard fit. lme4 accepts this family only
+with a vector response, so `cbind(s, f)` is refit as the proportion
+`s / (s + f)` with prior weights multiplied by `s + f`, as `glm()` does
+internally.
 
 For native refits alone, pass a `fit_bundle()` result to
 `WeightedRefitter.from_model(bundle, data=frame, control=control)`.
@@ -76,7 +87,7 @@ and row omission. Refitting requires the caller's source data.
 | `parameters(kind="fixed")` | DataFrame: `index`, `name`, `estimate`, and group/block/term columns. |
 | `group_rows(group, level)` | Fitted-row list for an exact level string, e.g. `("Subject", "308")`. |
 | `target(kind, key=None)` | Scalar target selected by parameter name or zero-based catalog index. |
-| `custom_target(function, label=...)` | Target from a pure JAX scalar callback `(beta, u, theta, b, weights, offsets)`. |
+| `custom_target(function, label=...)` | Target from a pure JAX scalar callback of one mapping with keys `beta`, `u`, `theta`, `b`, `weights`, `offsets` and `responses`. |
 | `combine(function, *targets, label=...)` | Smooth JAX scalar function of same-model targets and finite real constants; at least one target is required. |
 | `evaluate(target, fit=None, change=None)` | Scalar target value at baseline or supplied fitted parameters, using baseline or changed inputs. |
 
@@ -86,7 +97,10 @@ SD/variance/correlation describe random-effect distributions, not standard error
 `combine` accepts any real scalar JAX function differentiable through the
 requested order. Target operands vary along the fitted path; numeric constants
 and numerically captured baseline parameters stay fixed. Use `custom_target`
-for scalar functions of parameter arrays or direct dependence on weights and offsets.
+for scalar functions of parameter arrays or direct dependence on weights, offsets
+and responses. Read callback values by key, for example
+`model.custom_target(lambda v: v["beta"][1] ** 2, label="squared slope")`;
+later inputs add keys without changing existing ones.
 Nonscalar callbacks raise `TypeError`.
 
 `target("mean", row)` and `target("link", row)` select the fitted mean or linear
@@ -116,8 +130,9 @@ entropy_effect = model.effect(change, target=entropy, order=2)
 |---|---|
 | `weight_change(rows=..., keep=...)` | Retain a fraction `[0, 1]` of original weights; rows must be nonempty and unique. |
 | `offset_change(rows=..., add=...)` | Finite additive offset change on the linear-predictor scale. |
-| `change(weight_deltas=..., offset_deltas=...)` | Additive `{row: delta}` mappings or dense fitted-row vectors; resulting weights must be nonnegative. |
-| `sensitivity(target=..., rows=None, wrt="weights", as_array=False)` | Select weight or offset derivatives. Omit rows for all cases. Explicit rows retain order and duplicates. Use `as_array=True` for just the derivative vector. |
+| `response_change(rows=..., add=...)` | Finite additive change to the model-frame response; binomial responses change by successes with trials fixed. |
+| `change(weight_deltas=..., offset_deltas=..., response_deltas=...)` | Additive `{row: delta}` mappings or dense fitted-row vectors; resulting weights must be nonnegative. |
+| `sensitivity(target=..., rows=None, wrt="weights", as_array=False)` | Select weight, offset or response (`wrt="responses"`) derivatives. Omit rows for all cases. Explicit rows retain order and duplicates. Use `as_array=True` for just the derivative vector. |
 | `sensitivity(rows=None, wrt="weights")` | Without a target, return a `CasewiseSensitivity` with one row per selected observation for each parameter block. |
 | `sensitivity(directions=..., wrt="weights")` | Return a `DirectionalSensitivity` with one row per joint direction in a `(K, N)` matrix. |
 | `rank(target=..., by=None, keep=0, direction="absolute", top=10)` | First-order row/group screening; direction is absolute/increase/decrease. `top=None` returns all. |
@@ -125,22 +140,25 @@ entropy_effect = model.effect(change, target=entropy, order=2)
 | `derivatives(changes, order=2)` | For a sequence of changes, return `SecondOrderSensitivity`. Each block in `first` and `second` has one row per change in input order. The second derivative excludes the Taylor factor of one half. |
 | `effect(change, target=..., order=1)` | One-row Taylor prediction through the requested positive integral order. |
 | `curvature(change, target=..., other=None)` | Mixed derivative; omitted `other` repeats the direction. |
-| `curvature_matrix(weight_directions=None, target=..., offset_directions=None)` | Symmetric NumPy `(K, K)` array for `(K, N)` direction rows. |
+| `curvature_matrix(weight_directions=None, target=..., offset_directions=None, response_directions=None)` | Symmetric NumPy `(K, K)` array for `(K, N)` direction rows. |
 
 `N` counts fitted rows. Directions are additive deltas; omitted components are
-zero. Changes use original weights/offsets and leave the model unchanged.
+zero. Changes use original weights, offsets and responses and leave the model unchanged.
 Create changes through these model factories; constructing their private records
 is unsupported. Explicit zero deltas and `keep=1` are valid.
 An explicitly supplied `(0,N)` direction collection returns a float64 `(0,0)`
-curvature matrix. Omitting both direction arguments is invalid. A zero
+curvature matrix. Omitting every direction argument is invalid. A zero
 direction still validates its target baseline.
 Scalar curvature kernels are compiled lazily and reused by the target.
 `curvature_matrix` computes each first response once and retains it only for
 that query, using `O(K * (p + q + dim(theta)))` additional memory. Pair
 evaluations are bounded by `second_order_batch_size`.
-`change.directions()` copies the two dense additive vectors `(weights, offsets)`
-for array queries or independent reference calculations.
-`change.inputs()` copies the changed raw weights and total offsets. Weight
+`change.directions()` returns a dictionary of dense additive vectors keyed by
+input name, `"weights"`, `"offsets"` and `"responses"`, with zeros for unchanged
+inputs, for array queries or independent reference calculations.
+`change.inputs()` returns the changed raw weights, total offsets and responses
+(binomial: successes) under the same keys. Read entries by key; later inputs add
+keys without changing existing ones. Weight
 changes preserve the requested `keep * original_weight` endpoint exactly;
 reconstructing it from a delta can introduce floating-point cancellation.
 
@@ -163,7 +181,7 @@ joint = model.sensitivity(directions=directions)
 By default, `sensitivity(target=...)`, `rank`, `effect`, and `curvature` return pandas DataFrames.
 For repeated numerical work, `model.sensitivity(target=target, as_array=True)` returns
 an independent, writable float64 vector without constructing the table. This option
-requires a scalar target and supports both weights and offsets.
+requires a scalar target and supports weights, offsets and responses.
 `effect` reports `baseline`, `predicted_change`, and `predicted_value`;
 `second_order_correction` is missing for order 1. Curvature includes both first
 derivatives and the mixed second derivative.
@@ -197,12 +215,13 @@ See the [fixed-trial restriction](sensitivity.md#selection-and-interpretation).
 | Function | Inputs and returned arrays |
 |---|---|
 | `compute_casewise_sensitivity(model, indices=None)` | Integer indices, or all fitted rows when omitted; `CasewiseSensitivity` with `indices` and `beta (K,p)`, `u (K,q)`, `theta (K,m)`, `b (K,q)`. |
-| `compute_directional_sensitivity(model, directions=None, changes=None)` | Weight directions `(K,N)` or model-owned weight/offset changes; `DirectionalSensitivity` with the same blocks. |
+| `compute_directional_sensitivity(model, directions=None, changes=None)` | Weight directions `(K,N)` or model-owned changes of any inputs; `DirectionalSensitivity` with the same blocks. |
 | `compute_offset_sensitivity(model, indices=None, directions=None)` | All fitted rows when neither selector is supplied; otherwise casewise indices or directional arrays, with the same block shapes. |
-| `compute_second_order_sensitivity(model, weight_directions=..., offset_directions=..., other_weight_directions=..., other_offset_directions=...)` | Paired `(K,N)` directions; `first`, `other_first`, `second`. Omitted `other_*` repeats the primary direction; `second` is the unscaled derivative. |
+| `compute_response_sensitivity(model, indices=None, directions=None)` | As `compute_offset_sensitivity`, for model-frame responses (binomial: per success, trials fixed). |
+| `compute_second_order_sensitivity(model, weight_directions=..., offset_directions=..., response_directions=..., other_weight_directions=..., other_offset_directions=..., other_response_directions=...)` | Paired `(K,N)` directions; `first`, `other_first`, `second`. Omitted `other_*` repeats the primary direction; `second` is the unscaled derivative. |
 | `compute_second_order_sensitivity(model, changes=[change, ...])` | Model-owned changes replace the primary direction arrays; output rows preserve their order and duplicates. The same batch computation is reused. |
 | `compute_scalar_sensitivity(model, target)` | Same-model `Target`; `value` and all-case `weight_gradient (N,)`. |
-| `TargetCurvature(model, target, batch_size=None).evaluate(directions=None, changes=None)` | Weight directions `(K,N)` or model-owned weight/offset changes; two arrays `(K,)` of first and second derivatives. Batch size defaults to the model's `second_order_batch_size`. |
+| `TargetCurvature(model, target, batch_size=None).evaluate(directions=None, changes=None)` | Weight directions `(K,N)` or model-owned changes of any inputs; two arrays `(K,)` of first and second derivatives. Batch size defaults to the model's `second_order_batch_size`. |
 | `TargetCurvature(...).diagonal(indices=None)` | Raw-weight second derivatives `(K,)` in requested row order, including duplicates. Omitted indices select all fitted rows; basis directions use bounded batches. |
 
 Derivative arrays are float64. `compute_scalar_sensitivity` also returns the

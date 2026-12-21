@@ -9,7 +9,7 @@ import nudge
 from nudge.sensitivity.target_projection import target_mixed_response
 from tests.fixtures.higher_order_models import (
     BRANCHES, make_higher_order_model, make_correlated_higher_order_model,
-    joint_path, composed_target,
+    joint_path, response_path, composed_target,
 )
 from tests.fixtures.directional_reference import derivative_reference, dense_jacobian_reference
 
@@ -43,8 +43,9 @@ def test_native_joint_orders_one_through_seven(small_model, monkeypatch):
     for name in ("beta", "u", "theta", "b", "target"):
         values = getattr(actual, name)
         np.testing.assert_allclose(values, expected[name], rtol=3e-8, atol=2e-11, err_msg=f"joint.{name}")
+    directions = change.directions()
     first, _, second = target_mixed_response(
-        target._derivatives, dw, do, dw, do, same=True,
+        target._derivatives, directions, directions, same=True,
     )
     np.testing.assert_allclose(actual.target[:2], [first, second], rtol=2e-9, atol=2e-11)
     direct_first = model.effect(change, target=target, order=1).iloc[0]['first_order_change']
@@ -52,6 +53,25 @@ def test_native_joint_orders_one_through_seven(small_model, monkeypatch):
     assert model._baseline.snapshot.state.factor is factor
     for name, value in before.items():
         np.testing.assert_array_equal(model.state()[name], value)
+
+
+@pytest.mark.slow
+def test_native_response_path_orders_one_through_seven(small_model):
+    model = small_model[0]
+    dw, do, dy, change = response_path(model)
+    target = composed_target(model)
+    actual = model.derivatives(change, order=7, target=target)
+    expected = derivative_reference(model, dw, do, dy=dy)
+    for name in ("beta", "u", "theta", "b", "target"):
+        np.testing.assert_allclose(getattr(actual, name), expected[name], rtol=3e-8, atol=2e-11,
+                                   err_msg=f"response.{name}")
+    responses = model.response_change(rows=[2, 7], add=.3)
+    alone = model.derivatives(responses, order=7, target=target)
+    expected = derivative_reference(model, np.zeros_like(dw), np.zeros_like(do),
+                                    dy=responses.directions()["responses"])
+    for name in ("beta", "u", "theta", "b", "target"):
+        np.testing.assert_allclose(getattr(alone, name), expected[name], rtol=3e-8, atol=2e-11,
+                                   err_msg=f"responses.{name}")
 
 
 @pytest.mark.slow
@@ -95,8 +115,10 @@ def check_shrinking_joint_native_refits(model, frame, options):
         lambdat = sp.csc_matrix((fitted.theta[bundle.design.Lind], lt.indices, lt.indptr),
                                 shape=(lt.n_rows, lt.n_cols))
         modes = lambdat.T @ fitted.u
-        value = float(target._checked_value(fitted.beta, fitted.u, fitted.theta, modes,
-                                            w0 + t * dw, o0 + t * do))
+        value = float(target._checked_value(dict(
+            beta=fitted.beta, u=fitted.u, theta=fitted.theta, b=modes,
+            weights=w0 + t * dw, offsets=o0 + t * do,
+            responses=np.asarray(model._baseline.snapshot.point[1]["responses"]))))
         return np.concatenate((Psi, modes, [value]))
 
     center = refit(0.)

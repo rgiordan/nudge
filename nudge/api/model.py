@@ -68,6 +68,7 @@ class SensitivityModel:
     change = changes.change
     weight_change = changes.weight_change
     offset_change = changes.offset_change
+    response_change = changes.response_change
     sensitivity = model_queries.sensitivity
     rank = model_queries.rank
     effect = model_queries.effect

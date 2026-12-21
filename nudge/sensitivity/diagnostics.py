@@ -41,9 +41,9 @@ def factor_residual(snapshot: FittedSnapshot) -> float:
 
 def equation_diagnostics(baseline: FittedBaseline) -> tuple[jax.Array, float, float]:
     """Evaluate G and measure full G_Psi and transpose solves with bounded JVPs."""
-    Psi, weights, offsets = baseline.snapshot.point
+    Psi, inputs = baseline.snapshot.point
     p, q = baseline.snapshot.design.p, baseline.snapshot.design.q
-    scores, action = jax.linearize(lambda state: baseline.equations(state, weights, offsets), Psi)
+    scores, action = jax.linearize(lambda state: baseline.equations(state, inputs), Psi)
 
     # Three block-supported state probes plus one dense probe exercise coupling.
     positions = jnp.arange(Psi.size)

@@ -17,6 +17,7 @@ from nudge.fitted.design import FittedDesign
 from nudge.fitted.family import GLMMFamily
 from nudge.fitted.state import FittedState
 from nudge.sensitivity.implicit_derivatives import PathPoint
+from nudge.sensitivity.inputs import baseline_inputs
 from nudge.sensitivity.linear_solve import InnerSystem
 from nudge.sensitivity.working import WorkingState
 from nudge.sparse.random_effects import RandomEffectDesign
@@ -46,11 +47,11 @@ class FittedSnapshot:
 
     @cached_property
     def point(self) -> PathPoint:
-        """One packed numerical baseline (Psi, raw weights, total offsets)."""
+        """One packed numerical baseline (Psi, {input name: baseline value})."""
         state, design = self.state, self.design
         with jax.ensure_compile_time_eval():
             return (jnp.concatenate((state.beta, state.u, state.theta)),
-                    design.weights, design.offset)
+                    baseline_inputs(design))
 
     @cached_property
     def solve_factor(self) -> Callable[[ArrayLike], NDArray[np.float64]]:

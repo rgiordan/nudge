@@ -1,6 +1,6 @@
 # nudge
 
-Nudge estimates local weight and offset effects in `lme4` mixed models,
+Nudge estimates local weight, offset and response effects in `lme4` mixed models,
 without refitting.
 
 ## Install

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from functools import cached_property
 from typing import TYPE_CHECKING
@@ -20,6 +20,7 @@ from nudge.sensitivity.implicit_derivatives import (
     second_directional,
     taylor_coefficient,
 )
+from nudge.sensitivity.inputs import INPUT_NAMES, complete_inputs
 from nudge.sensitivity.snapshot import FittedSnapshot
 from nudge.validation import real_scalar
 
@@ -27,9 +28,16 @@ if TYPE_CHECKING:
     from nudge.sensitivity.baseline import FittedBaseline
 
 
-ScalarTargetFunction = Callable[
-    [jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array], ArrayLike
-]
+ScalarTargetFunction = Callable[[Mapping[str, jax.Array]], ArrayLike]
+"""Scalar callback of one mapping: state blocks beta, u, theta, b and every input."""
+
+STATE_BLOCKS: tuple[str, ...] = ("beta", "u", "theta", "b")
+TARGET_KEYS: tuple[str, ...] = STATE_BLOCKS + INPUT_NAMES
+
+
+def _input_matrix(like: jax.Array, directions: Mapping[str, jax.Array]) -> dict[str, jax.Array]:
+    """Complete (K,N) direction rows for every registered input, zero when omitted."""
+    return complete_inputs(directions, like)
 
 
 def project_mode_first(snapshot: FittedSnapshot, coordinates: jax.Array) -> jax.Array:
@@ -43,11 +51,19 @@ def project_mode_first(snapshot: FittedSnapshot, coordinates: jax.Array) -> jax.
 
 def prepare_first_response(baseline: FittedBaseline) -> Callable[..., tuple[jax.Array, jax.Array | None]]:
     """Compile complete first responses once per fitted owner and input shape."""
-    def evaluate(*, include_b: bool = True, **inputs: jax.Array) -> tuple[jax.Array, jax.Array | None]:
-        coordinates = derivatives.first_state_derivatives(baseline, **inputs)
+    def evaluate(
+        *,
+        include_b: bool = True,
+        indices: jax.Array | None = None,
+        index_input: str = "weights",
+        directions: Mapping[str, jax.Array] | None = None,
+    ) -> tuple[jax.Array, jax.Array | None]:
+        coordinates = derivatives.first_state_derivatives(
+            baseline, indices, index_input=index_input, directions=directions,
+        )
         b = project_mode_first(baseline.snapshot, coordinates) if include_b else None
         return coordinates, b
-    return jax.jit(evaluate, static_argnames=("include_b",))
+    return jax.jit(evaluate, static_argnames=("include_b", "index_input"))
 
 
 def project_mode_mixed(
@@ -81,13 +97,13 @@ def prepare_second_response(baseline: FittedBaseline) -> Callable[..., tuple[
         assert supplied
         count = next(iter(supplied.values())).shape[0]
         zeros = jnp.zeros((count, snapshot.design.n_obs), dtype=jnp.float64)
-        zero_response = (jnp.zeros((snapshot.design.p + snapshot.design.q + snapshot.state.theta.size, count)),
+        zero_response = (jnp.zeros((snapshot.point[0].size, count)),
                          jnp.zeros((snapshot.design.q, count)))
 
         def first(directions: dict[str, jax.Array]) -> tuple[jax.Array, jax.Array]:
             if not directions:
                 return zero_response
-            coordinates, b = first_response(**directions)
+            coordinates, b = first_response(directions=directions)
             assert b is not None
             return coordinates, b
 
@@ -97,8 +113,7 @@ def prepare_second_response(baseline: FittedBaseline) -> Callable[..., tuple[
             other = inputs if other_inputs is None else other_inputs
             mixed = baseline.solve(-derivatives.mixed_equation_rhs(
                 baseline, left[0], right[0],
-                inputs.get("weight_directions", zeros), inputs.get("offset_directions", zeros),
-                other.get("weight_directions", zeros), other.get("offset_directions", zeros),
+                _input_matrix(zeros, inputs), _input_matrix(zeros, other),
             ))
             second = mixed, project_mode_mixed(snapshot, left[0], right[0], mixed)
         else:
@@ -113,11 +128,11 @@ def callback_arguments(
     beta: jax.Array,
     u: jax.Array,
     theta: jax.Array,
-    weights: jax.Array,
-    offsets: jax.Array,
-) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
-    """Construct callback modes from explicit fitted fields."""
-    return beta, u, theta, snapshot.ops.apply_lambda(theta, u), weights, offsets
+    inputs: Mapping[str, jax.Array],
+) -> dict[str, jax.Array]:
+    """Construct the target mapping: state blocks, model-scale modes and every input."""
+    return {"beta": beta, "u": u, "theta": theta,
+            "b": snapshot.ops.apply_lambda(theta, u), **inputs}
 
 
 def prepare_series_projection(
@@ -129,31 +144,29 @@ def prepare_series_projection(
     p, q = snapshot.design.p, snapshot.design.q
     def evaluate(
         coordinates: jax.Array,
-        weights: jax.Array,
-        offsets: jax.Array,
+        directions: dict[str, jax.Array],
         *,
         include_b: bool,
     ) -> jax.Array:
         coefficients = jnp.stack([taylor_coefficient(value, k)
                                   for k, value in enumerate(coordinates, 1)])
 
-        def outputs(Psi: jax.Array, w: jax.Array, o: jax.Array) -> jax.Array:
-            args = callback_arguments(snapshot, Psi[:p], Psi[p:p + q], Psi[p + q:], w, o)
-            b = args[3]
+        def outputs(Psi: jax.Array, inputs: dict[str, jax.Array]) -> jax.Array:
+            values = callback_arguments(snapshot, Psi[:p], Psi[p:p + q], Psi[p + q:], inputs)
+            b = values["b"]
             if function is None:
                 return b
-            h = real_scalar(function(*args))
+            h = real_scalar(function(values))
             return jnp.concatenate((b, h[None])) if include_b else h
 
-        return project_path(outputs, point, coefficients, weights, offsets)
+        return project_path(outputs, point, coefficients, directions)
     return jax.jit(evaluate, static_argnames=("include_b",))
 
 
 def project_derivative_series(
     baseline: FittedBaseline,
     coordinates: jax.Array,
-    weights: jax.Array | NDArray[np.float64],
-    offsets: jax.Array | NDArray[np.float64],
+    directions: Mapping[str, jax.Array | NDArray[np.float64]],
     *,
     target: PreparedTarget | None = None,
     include_b: bool = True,
@@ -162,12 +175,15 @@ def project_derivative_series(
     b: jax.Array | None
     h: jax.Array | None
     values: jax.Array | None
-    if not bool(jnp.any(weights)) and not bool(jnp.any(offsets)):
+    if not any(bool(np.any(value)) for value in directions.values()):
         order = coordinates.shape[0]
         return (jnp.zeros((order, baseline.snapshot.design.q), dtype=jnp.float64) if include_b else None,
                 None if target is None else jnp.zeros(order, dtype=jnp.float64))
+    complete = complete_inputs({name: jnp.asarray(value, dtype=jnp.float64)
+                                for name, value in directions.items()},
+                               baseline.snapshot.design.offset)
     query = baseline._mode_series if target is None else target._series
-    values = query(coordinates, jnp.asarray(weights), jnp.asarray(offsets), include_b=include_b)
+    values = query(coordinates, complete, include_b=include_b)
     if target is None:
         b, h = values, None
     elif include_b:
@@ -194,11 +210,13 @@ class PreparedTarget:
     value: float
 
     @cached_property
-    def gradients(self) -> tuple[jax.Array, jax.Array, jax.Array]:
+    def gradients(self) -> tuple[jax.Array, dict[str, jax.Array]]:
+        """(h_Psi, {input name: direct input gradient})."""
         # First access may occur during another trace; retain concrete arrays.
         with jax.ensure_compile_time_eval():
-            gradients = jax.grad(self.evaluate, argnums=(0, 1, 2))(*self.baseline.snapshot.point)
-            finite = jnp.stack([jnp.all(jnp.isfinite(value)) for value in gradients])
+            gradients = jax.grad(self.evaluate, argnums=(0, 1))(*self.baseline.snapshot.point)
+            finite = jnp.stack([jnp.all(jnp.isfinite(value))
+                                for value in jax.tree_util.tree_leaves(gradients)])
             if not bool(jnp.all(finite)):
                 raise ValueError("Target gradients must be finite.")
             return gradients
@@ -215,23 +233,25 @@ class PreparedTarget:
 
     @cached_property
     def _curvature(self) -> Callable[..., jax.Array]:
-        """Compile scalar mixed derivatives once, using the retained adjoint."""
+        """Compile scalar mixed derivatives once, using the retained adjoint.
+
+        Call with (left, right, left_inputs, right_inputs): state columns and
+        complete (K,N) input direction mappings.
+        """
         baseline, adjoint = self.baseline, self.adjoint
 
-        def contracted_output(Psi: jax.Array, weights: jax.Array, offsets: jax.Array) -> jax.Array:
-            return self.evaluate(Psi, weights, offsets) - adjoint @ baseline.equations(Psi, weights, offsets)
+        def contracted_output(Psi: jax.Array, inputs: dict[str, jax.Array]) -> jax.Array:
+            return self.evaluate(Psi, inputs) - adjoint @ baseline.equations(Psi, inputs)
 
         def curvature(
             left: jax.Array,
             right: jax.Array,
-            dw: jax.Array,
-            do: jax.Array,
-            ew: jax.Array,
-            eo: jax.Array,
+            left_inputs: dict[str, jax.Array],
+            right_inputs: dict[str, jax.Array],
         ) -> jax.Array:
             return jax.vmap(lambda s, t: second_directional(
                 contracted_output, baseline.snapshot.point, s, t,
-            ))((left.T, dw, do), (right.T, ew, eo))
+            ))((left.T, left_inputs), (right.T, right_inputs))
 
         return jax.jit(curvature)
 
@@ -240,57 +260,74 @@ class PreparedTarget:
         """Retain complete scalar batches; absent components skip their partials."""
         baseline = self.baseline
 
-        def evaluate(**inputs: jax.Array) -> tuple[jax.Array, jax.Array]:
-            first, _ = baseline._first_order_response(include_b=False, **inputs)
-            zeros = jnp.zeros_like(next(iter(inputs.values())))
-            dw = inputs.get("weight_directions", zeros)
-            do = inputs.get("offset_directions", zeros)
-            return self.project_first(first, dw, do), self._curvature(first, first, dw, do, dw, do)
+        def evaluate(directions: dict[str, jax.Array]) -> tuple[jax.Array, jax.Array]:
+            first, _ = baseline._first_order_response(include_b=False, directions=directions)
+            complete = _input_matrix(next(iter(directions.values())), directions)
+            return self.project_first(first, complete), self._curvature(first, first, complete, complete)
 
         return jax.jit(evaluate)
 
-    def evaluate(self, Psi: jax.Array, weights: jax.Array, offsets: jax.Array) -> jax.Array:
+    def evaluate(self, Psi: jax.Array, inputs: Mapping[str, jax.Array]) -> jax.Array:
         snapshot = self.baseline.snapshot
         p, q = snapshot.design.p, snapshot.design.q
-        return real_scalar(self.function(*callback_arguments(
-            snapshot, Psi[:p], Psi[p:p + q], Psi[p + q:], weights, offsets,
+        return real_scalar(self.function(callback_arguments(
+            snapshot, Psi[:p], Psi[p:p + q], Psi[p + q:], inputs,
         )))
 
-    def input_gradient(self, *, offset: bool = False) -> jax.Array:
+    def input_gradient(self, *, input: str = "weights") -> jax.Array:
         """Apply h_x - G_x.T lambda without constructing casewise state columns."""
-        return self.gradients[2 if offset else 1] - self.baseline._input_transpose(self.adjoint, offset=offset)
+        return self.gradients[1][input] - self.baseline._input_transpose(self.adjoint, input=input)
+
+    def _direct(self, directions: Mapping[str, jax.Array]) -> jax.Array:
+        direct = self.gradients[1]
+        total = None
+        for name, value in directions.items():
+            term = value @ direct[name]
+            total = term if total is None else total + term
+        assert total is not None
+        return total
 
     def project_first(
         self,
         response: jax.Array,
-        weights: jax.Array,
-        offsets: jax.Array,
+        directions: Mapping[str, jax.Array],
     ) -> jax.Array:
-        return (self.gradients[0] @ response + weights @ self.gradients[1]
-                + offsets @ self.gradients[2])
+        """Total first derivative from state columns and (K,N) input directions."""
+        return self.gradients[0] @ response + self._direct(directions)
 
     def project_input(
         self,
         partial: jax.Array,
-        weights: jax.Array,
-        offsets: jax.Array,
+        directions: Mapping[str, jax.Array],
     ) -> jax.Array:
         """Contract input actions with the adjoint, including direct dependence."""
-        return (-self.adjoint @ partial + weights @ self.gradients[1]
-                + offsets @ self.gradients[2])
+        return -self.adjoint @ partial + self._direct(directions)
+
+
+Components = Mapping[str, "NDArray[np.float64] | None"]
+
+
+def _rows(components: Components, start: int, stop: int, count: int, n: int) -> dict[str, NDArray[np.float64]]:
+    """Complete (count,N) rows of every registered input for one block."""
+    zero = np.zeros((count, n), dtype=np.float64)
+    return {name: zero if components.get(name) is None else
+            np.asarray(components[name])[start:stop]  # type: ignore[index]
+            for name in INPUT_NAMES}
 
 
 def target_curvature_matrix(
     target: PreparedTarget,
-    weights: NDArray[np.float64] | None,
-    offsets: NDArray[np.float64] | None,
+    components: Components,
 ) -> NDArray[np.float64]:
-    """Compute each first response once, then evaluate bounded upper-triangle pairs."""
+    """Compute each first response once, then evaluate bounded upper-triangle pairs.
+
+    ``components`` maps input names to (K,N) direction rows; omitted inputs are zero.
+    """
     baseline = target.baseline
-    directions = weights if weights is not None else offsets
-    assert directions is not None
-    k, n = directions.shape
-    if not any(value is not None and np.any(value) for value in (weights, offsets)):
+    supplied = [value for value in components.values() if value is not None]
+    assert supplied
+    k, n = supplied[0].shape
+    if not any(np.any(value) for value in supplied):
         return np.zeros((k, k), dtype=np.float64)
     curvature = target._curvature
     matrix = np.zeros((k, k), dtype=np.float64)
@@ -298,27 +335,24 @@ def target_curvature_matrix(
     responses = np.empty((k, baseline.snapshot.point[0].size), dtype=np.float64)
     for start in range(0, k, size):
         stop = min(start + size, k)
-        block = derivatives.first_response_batch(
-            baseline, (weights, offsets), start, stop,
-        )
+        block = derivatives.first_response_batch(baseline, components, start, stop)
         responses[start:stop] = np.asarray(block).T
 
-    zero = np.zeros(n, dtype=np.float64)
     for i in range(k):
-        dw, do = zero if weights is None else weights[i], zero if offsets is None else offsets[i]
-        if not np.any(dw) and not np.any(do):
+        row = _rows(components, i, i + 1, 1, n)
+        if not any(np.any(value) for value in row.values()):
             continue
         for start in range(i, k, size):
             stop = min(start + size, k)
             count = stop - start
-            ew = np.broadcast_to(zero, (count, n)) if weights is None else weights[start:stop]
-            eo = np.broadcast_to(zero, (count, n)) if offsets is None else offsets[start:stop]
-            if not np.any(ew) and not np.any(eo):
+            other = _rows(components, start, stop, count, n)
+            if not any(np.any(value) for value in other.values()):
                 continue
             values = curvature(
                 np.broadcast_to(responses[i], (count, responses.shape[1])).T,
                 responses[start:stop].T,
-                np.broadcast_to(dw, (count, n)), np.broadcast_to(do, (count, n)), ew, eo,
+                {name: np.broadcast_to(value, (count, n)) for name, value in row.items()},
+                other,
             )
             matrix[i, start:stop] = matrix[start:stop, i] = values
 
@@ -329,18 +363,18 @@ def target_case_response(
     target: PreparedTarget,
     indices: NDArray[np.int32] | None,
     *,
-    offset: bool = False,
+    input: str = "weights",
 ) -> jax.Array:
     if indices is None:
-        return target.input_gradient(offset=offset)
+        return target.input_gradient(input=input)
     baseline = target.baseline
     selected, inverse = np.unique(indices, return_inverse=True)
     if len(selected) == baseline.snapshot.design.n_obs:
-        values = target.input_gradient(offset=offset)
+        values = target.input_gradient(input=input)
     else:
         batches = []
-        direct = target.gradients[2 if offset else 1]
-        for start, stop, inputs in derivatives.input_batches(baseline, indices=selected, offset=offset):
+        direct = target.gradients[1][input]
+        for start, stop, inputs in derivatives.input_batches(baseline, indices=selected, input=input):
             partial = baseline._input_partials(**inputs)
             batches.append(-target.adjoint @ partial + direct[selected[start:stop]])
         values = jnp.concatenate(batches) if batches else jnp.empty(0, dtype=jnp.float64)
@@ -349,57 +383,51 @@ def target_case_response(
 
 def _direction_input_partials(
     baseline: FittedBaseline,
-    weights: NDArray[np.float64],
-    offsets: NDArray[np.float64],
-) -> tuple[jax.Array | None, jax.Array, jax.Array]:
-    """Assemble input actions; None denotes an all-zero input path."""
-    has_weights, has_offsets = np.any(weights), np.any(offsets)
-    dw, do = jnp.asarray(weights[None, :]), jnp.asarray(offsets[None, :])
-    if not has_weights and not has_offsets:
-        return None, dw, do
-    partial = baseline._input_partials(
-        weight_directions=dw if has_weights else None,
-        offset_directions=do if has_offsets else None,
-    )
-    return partial, dw, do
+    directions: Mapping[str, NDArray[np.float64]],
+) -> tuple[jax.Array | None, dict[str, jax.Array]]:
+    """Assemble input actions for one direction; None denotes an all-zero input path."""
+    n = baseline.snapshot.design.n_obs
+    complete = {name: jnp.asarray(directions[name][None, :]) if name in directions
+                else jnp.zeros((1, n), dtype=jnp.float64) for name in INPUT_NAMES}
+    active = {name: complete[name] for name in INPUT_NAMES
+              if name in directions and np.any(directions[name])}
+    if not active:
+        return None, complete
+    return baseline._input_partials(directions=active), complete
 
 
 def target_direction_response(
     target: PreparedTarget,
-    weights: NDArray[np.float64],
-    offsets: NDArray[np.float64],
+    directions: Mapping[str, NDArray[np.float64]],
 ) -> jax.Array:
-    partial, dw, do = _direction_input_partials(target.baseline, weights, offsets)
+    partial, complete = _direction_input_partials(target.baseline, directions)
     if partial is None:
         return jnp.asarray(0., dtype=jnp.float64)
-    return target.project_input(partial, dw, do)[0]
+    return target.project_input(partial, complete)[0]
 
 
 def target_mixed_response(
     target: PreparedTarget,
-    dw: NDArray[np.float64],
-    do: NDArray[np.float64],
-    ew: NDArray[np.float64],
-    eo: NDArray[np.float64],
+    directions: Mapping[str, NDArray[np.float64]],
+    other: Mapping[str, NDArray[np.float64]],
     *,
     same: bool,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     baseline = target.baseline
 
-    left, dw_jax, do_jax = _direction_input_partials(baseline, dw, do)
-    right, ew_jax, eo_jax = ((left, dw_jax, do_jax) if same
-                           else _direction_input_partials(baseline, ew, eo))
+    left, d = _direction_input_partials(baseline, directions)
+    right, e = (left, d) if same else _direction_input_partials(baseline, other)
     if left is None or right is None:
         zero = jnp.asarray(0., dtype=jnp.float64)
-        first = zero if left is None else target.project_input(left, dw_jax, do_jax)[0]
+        first = zero if left is None else target.project_input(left, d)[0]
         other_first = first if same else (
-            zero if right is None else target.project_input(right, ew_jax, eo_jax)[0]
+            zero if right is None else target.project_input(right, e)[0]
         )
         return first, other_first, zero
     left = baseline.solve(-left)
     right = left if same else baseline.solve(-right)
     curvature = target._curvature
-    first = target.project_first(left, dw_jax, do_jax)[0]
-    other_first = first if same else target.project_first(right, ew_jax, eo_jax)[0]
-    second = curvature(left, right, dw_jax, do_jax, ew_jax, eo_jax)[0]
+    first = target.project_first(left, d)[0]
+    other_first = first if same else target.project_first(right, e)[0]
+    second = curvature(left, right, d, e)[0]
     return first, other_first, second

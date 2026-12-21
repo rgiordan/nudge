@@ -13,6 +13,7 @@ from nudge.api.array_queries import (
     compute_casewise_sensitivity,
     compute_directional_sensitivity,
     compute_offset_sensitivity,
+    compute_response_sensitivity,
     compute_scalar_sensitivity,
     compute_second_order_sensitivity,
 )
@@ -35,7 +36,8 @@ __all__ = [
     "CasewiseSensitivity", "DirectionalSensitivity", "ScalarSensitivity",
     "SecondOrderSensitivity", "TargetCurvature",
     "compute_casewise_sensitivity", "compute_directional_sensitivity",
-    "compute_offset_sensitivity", "compute_scalar_sensitivity",
+    "compute_offset_sensitivity", "compute_response_sensitivity",
+    "compute_scalar_sensitivity",
     "compute_second_order_sensitivity",
     "fit_bundle", "make_fit_control", "WeightedRefitter",
 ]

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import cast
 
 import jax
 import jax.numpy as jnp
 
+from nudge.sensitivity.inputs import normalized_response
 from nudge.sensitivity.likelihood import conditional_deviance, likelihood_score, linear_predictor
 from nudge.sensitivity.linear_solve import InnerSystem
 from nudge.sensitivity.random_effect_precision import logdet_hu_gradients, solve_hu
@@ -22,6 +24,7 @@ def inner_equations(
     snapshot: FittedSnapshot,
     *,
     offset: jax.Array,
+    response: jax.Array | None = None,
 ) -> jax.Array:
     """Negative joint log-likelihood scores in the fitted inner row order.
 
@@ -29,7 +32,7 @@ def inner_equations(
     nAGQ=1 rows are u. Mode-response solves use the negative of these scores.
     """
     eta = linear_predictor(theta, beta, u, offset, snapshot)
-    score = likelihood_score(eta, weights_raw, snapshot)
+    score = likelihood_score(eta, weights_raw, snapshot, response)
     u_score = u - snapshot.ops.apply_lambda_t(theta, snapshot.ops.apply_z_transpose(score))
     if snapshot.outer_includes_beta:
         return u_score
@@ -44,15 +47,16 @@ def conditional_outer_score(
     snapshot: FittedSnapshot,
     *,
     offset: jax.Array,
+    response: jax.Array | None = None,
 ) -> jax.Array:
     """Full-deviance score in outer coordinate order, with u held fixed."""
     ops = snapshot.ops
     if snapshot.family.name == "gaussian":
         return jax.grad(lambda th: conditional_deviance(
-            th, beta, u, weights_raw, snapshot, offset=offset,
+            th, beta, u, weights_raw, snapshot, offset=offset, response=response,
         ))(theta)
     eta = linear_predictor(theta, beta, u, offset, snapshot)
-    score = likelihood_score(eta, weights_raw, snapshot)
+    score = likelihood_score(eta, weights_raw, snapshot, response)
     _, pullback = jax.vjp(lambda th: ops.apply_lambda(th, u), theta)
     theta_score = pullback(-2 * ops.apply_z_transpose(score))[0]
     if snapshot.outer_includes_beta:
@@ -71,6 +75,7 @@ def _inner_adjoint_correction(
     curvature: jax.Array,
     *,
     offset: jax.Array,
+    response: jax.Array | None = None,
 ) -> jax.Array:
     """Contract the inner response through one derivative-aware symmetric solve.
 
@@ -80,7 +85,7 @@ def _inner_adjoint_correction(
     if snapshot.outer_includes_beta:
         adjoint = solve_hu(theta, curvature, logdet_u, snapshot)
         _, pullback = jax.vjp(
-            lambda beta, theta: inner_equations(theta, beta, u, weights_raw, snapshot, offset=offset),
+            lambda beta, theta: inner_equations(theta, beta, u, weights_raw, snapshot, offset=offset, response=response),
             beta, theta,
         )
         return jnp.concatenate(pullback(-adjoint))
@@ -88,7 +93,7 @@ def _inner_adjoint_correction(
         theta, curvature, logdet_beta, logdet_u, snapshot,
     )
     _, pullback = jax.vjp(
-        lambda th: inner_equations(th, beta, u, weights_raw, snapshot, offset=offset), theta,
+        lambda th: inner_equations(th, beta, u, weights_raw, snapshot, offset=offset, response=response), theta,
     )
     return pullback(-jnp.concatenate((adjoint_beta, adjoint_u)))[0]
 
@@ -101,6 +106,7 @@ def _working_curvature_at_state(
     snapshot: FittedSnapshot,
     *,
     offset: jax.Array,
+    response: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array | None]:
     """Compute live effective curvature and its predictor derivative once."""
     eta = linear_predictor(theta, beta, u, offset, snapshot)
@@ -125,9 +131,10 @@ def outer_equation(
     snapshot: FittedSnapshot,
     *,
     offset: jax.Array,
+    response: jax.Array | None = None,
 ) -> jax.Array:
     """Profiled score in theta or (beta,theta) outer coordinate order."""
-    direct = conditional_outer_score(theta, beta, u, weights_raw, snapshot, offset=offset)
+    direct = conditional_outer_score(theta, beta, u, weights_raw, snapshot, offset=offset, response=response)
     curvature, dcurvature_deta = _working_curvature_at_state(theta, beta, u, weights_raw, snapshot, offset=offset)
     logdet_theta, logdet_beta, logdet_u = logdet_hu_gradients(
         theta, u, curvature, dcurvature_deta, snapshot,
@@ -136,7 +143,8 @@ def outer_equation(
         # Gaussian working curvature is independent of beta/u.
         return direct + logdet_theta
     correction = _inner_adjoint_correction(
-        theta, beta, u, weights_raw, snapshot, logdet_beta, logdet_u, curvature, offset=offset,
+        theta, beta, u, weights_raw, snapshot, logdet_beta, logdet_u, curvature,
+        offset=offset, response=response,
     )
     logdet_outer = (jnp.concatenate((logdet_beta, logdet_theta))
                     if snapshot.outer_includes_beta else logdet_theta)
@@ -145,19 +153,22 @@ def outer_equation(
 
 def fitted_equations(
     Psi: jax.Array,
-    weights_raw: jax.Array,
-    offset: jax.Array,
+    inputs: Mapping[str, jax.Array],
     snapshot: FittedSnapshot,
 ) -> jax.Array:
-    """Return G for Psi=(beta,u,theta), with inner equations followed by outer equations.
+    """Return G for Psi=(beta,u,theta) and registered inputs, inner rows then outer rows.
 
-    G_in is the negative joint log-likelihood score (Gaussian: half PWRSS).
-    G_out uses -2 log-likelihood scaling, including the profiled correction.
-    Rows are (beta,u,theta) for Gaussian/nAGQ=0 and (u,beta,theta) for nAGQ=1.
+    ``inputs`` maps every registered input name to its (N,) value; responses are
+    in public units (binomial successes). G_in is the negative joint log-likelihood
+    score (Gaussian: half PWRSS). G_out uses -2 log-likelihood scaling, including
+    the profiled correction. Rows are (beta,u,theta) for Gaussian/nAGQ=0 and
+    (u,beta,theta) for nAGQ=1.
     """
     p, q = snapshot.design.p, snapshot.design.q
     beta, u, theta = Psi[:p], Psi[p:p + q], Psi[p + q:]
-    inner = inner_equations(theta, beta, u, weights_raw, snapshot, offset=offset)
+    weights_raw, offset = inputs["weights"], inputs["offsets"]
+    response = normalized_response(inputs["responses"], snapshot.design.response)
+    inner = inner_equations(theta, beta, u, weights_raw, snapshot, offset=offset, response=response)
 
-    outer = outer_equation(theta, beta, u, weights_raw, snapshot, offset=offset)
+    outer = outer_equation(theta, beta, u, weights_raw, snapshot, offset=offset, response=response)
     return jnp.concatenate([inner, outer])
