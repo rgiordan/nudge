@@ -77,7 +77,8 @@ class WeightedRefitter:
                                   data=result.r_data, **{"na.action": stats.na_fail})
         formula_offset = stats.model_offset(frame)
         if formula_offset is not ro.NULL:
-            result._formula_offset = np.asarray(formula_offset)
+            # Copy: np.asarray can view R memory that R later frees.
+            result._formula_offset = np.array(formula_offset, dtype=np.float64)
         return result
 
     def fit(
