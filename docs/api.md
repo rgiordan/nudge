@@ -37,6 +37,13 @@ A change with response deltas writes the changed response into a copy of the
 source data. This requires the formula response to be a numeric data column,
 or `cbind(successes, failures)` of two columns for binomial models (trials
 stay fixed); transformed responses such as `log(y)` are rejected.
+Binomial and Poisson response refits use a copy of the family whose `aic`
+uses `lgamma`, because lme4's built-in `aic` is infinite (Poisson) or rounds
+the counts (binomial) at non-integer counts, which stalls or distorts the fit.
+At integer counts it matches the standard fit. lme4 accepts this family only
+with a vector response, so `cbind(s, f)` is refit as the proportion
+`s / (s + f)` with prior weights multiplied by `s + f`, as `glm()` does
+internally.
 
 For native refits alone, pass a `fit_bundle()` result to
 `WeightedRefitter.from_model(bundle, data=frame, control=control)`.

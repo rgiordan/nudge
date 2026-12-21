@@ -97,7 +97,7 @@ class WeightedRefitter:
         if weights is None:
             raise ValueError("weights are required for each refit.")
         offset = 0. if self._model is None else np.asarray(self._model.design.offset)
-        r_data = self.r_data
+        r_data, formula, continuous = self.r_data, self.formula, False
         if isinstance(weights, Change):
             if self._model is None or isinstance(self._model, Lme4ModelBundle):
                 raise ValueError("Use WeightedRefitter.from_model() with a prepared model to fit a Change.")
@@ -106,12 +106,15 @@ class WeightedRefitter:
             inputs = change.inputs()
             weights, offset = inputs["weights"], inputs["offsets"]
             if change._responses:
-                r_data = _to_r_data(self._changed_response_data(inputs["responses"]))
+                data, formula, trial_weights = self._changed_response_data(inputs["responses"])
+                r_data, continuous = _to_r_data(data), self.family != "gaussian"
+                if trial_weights is not None:
+                    weights = np.asarray(weights) * trial_weights
         # lme4 adds the formula offset; pass only the remaining external offset.
         offset = offset - self._formula_offset
         r_weights = _to_r_weights(weights, n_obs=self.n_obs)
         fit = calls._fit_lme4_raw(
-            self.formula,
+            formula,
             self.family,
             r_data=r_data,
             r_weights=r_weights,
@@ -120,14 +123,21 @@ class WeightedRefitter:
             start_theta=self._starts[0] if start_theta is _DEFAULT else start_theta,
             start_beta=self._starts[1] if start_beta is _DEFAULT else start_beta,
             n_agq=self.n_agq,
+            continuous_family=continuous,
         )
         return _extract_fit_result(fit, family=self.family)
 
-    def _changed_response_data(self, responses: ArrayLike) -> pd.DataFrame:
-        """Copy source data with the formula response replaced by changed responses.
+    def _changed_response_data(
+        self, responses: ArrayLike,
+    ) -> tuple[pd.DataFrame, str, np.ndarray | None]:
+        """Return (data, formula, trial weights) refitting changed responses.
 
         ``responses`` use public units (binomial: successes). The response must
         be a numeric data column or cbind(successes, failures) of two columns.
+        Changed counts are refit with a family that accepts non-integer counts,
+        which lme4 allows only for vector responses, so cbind(s, f) becomes the
+        proportion s / (s + f) with prior weights multiplied by the returned
+        trials, as glm() does internally.
         """
         from nudge.api.model import SensitivityModel
         assert isinstance(self._model, SensitivityModel)
@@ -154,13 +164,16 @@ class WeightedRefitter:
             column = numeric_column(parts[1])
             safe = np.where(trials > 0, trials, 1.)
             data[column] = values / safe
-        elif len(parts) == 3 and parts[0] == "cbind" and self.family == "binomial":
-            successes, failures = numeric_column(parts[1]), numeric_column(parts[2])
-            data[successes] = values
-            data[failures] = trials - values
-        else:
-            raise ValueError(self._response_refit_message)
-        return data
+            return data, self.formula, None
+        if len(parts) == 3 and parts[0] == "cbind" and self.family == "binomial":
+            numeric_column(parts[1]), numeric_column(parts[2])
+            name = ".nudge_response"
+            data[name] = np.where(trials > 0, values / np.where(trials > 0, trials, 1.), 0.)
+            formula = str(ro.r(
+                "function(f, name) { f <- stats::as.formula(f); f[[2]] <- as.name(name);"
+                " paste(deparse(f, width.cutoff = 500L), collapse = ' ') }")(self.formula, name)[0])
+            return data, formula, trials
+        raise ValueError(self._response_refit_message)
 
     _response_refit_message = (
         "Refitting response changes requires the formula response to be a numeric data column "

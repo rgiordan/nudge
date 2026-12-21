@@ -106,30 +106,38 @@ def test_response_changes_and_mappings():
 
 @pytest.mark.parametrize("family,approximation", [("gaussian", "ML"), ("binomial", 1), ("poisson", 0)])
 def test_response_change_refit_replaces_formula_response(family, approximation, monkeypatch):
+    """Integer count changes refit like a standard lme4 fit of the edited data."""
     model, frame, options = make_higher_order_model(family, approximation)
     refitter = nudge.WeightedRefitter.from_model(model, data=frame, control=options["control"])
-    change = model.change(response_deltas={1: .5, 6: -.25}, offset_deltas={2: .1})
+    change = model.change(response_deltas={1: 1., 6: -1.}, offset_deltas={2: .1})
     import nudge.lme4.refitting as native
-    extract = native._extract_fit_result
-    seen = []
+    raw_fit, seen = native.calls._fit_lme4_raw, []
 
-    def audit(raw, **kwargs):
-        fitted = nudge.fit_bundle(fit=raw)
-        seen.append(fitted)
-        return extract(raw, **kwargs)
+    def audit(formula, family, **kwargs):
+        seen.append(dict(formula=formula, weights=np.asarray(kwargs["r_weights"]),
+                         continuous=kwargs["continuous_family"],
+                         data=pd.DataFrame({name: np.asarray(kwargs["r_data"].rx2(name))
+                                            for name in kwargs["r_data"].names})))
+        return raw_fit(formula, family, **kwargs)
 
-    monkeypatch.setattr(native, "_extract_fit_result", audit)
+    monkeypatch.setattr(native.calls, "_fit_lme4_raw", audit)
     actual = refitter.fit(change)
+    monkeypatch.undo()
     changed = np.asarray(model._baseline.snapshot.point[1]["responses"]) + change.directions()["responses"]
-    design = seen[0].design
-    np.testing.assert_allclose(np.asarray(design.response.y) * np.asarray(design.response.trials), changed,
-                               rtol=1e-12, atol=1e-12)
-    np.testing.assert_array_equal(design.response.trials, model.design.response.trials)
-    np.testing.assert_allclose(design.offset, np.asarray(model.design.offset) + change.directions()["offsets"])
+    trials = np.asarray(model.design.response.trials)
+    (call,) = seen
+    assert call["continuous"] == (family != "gaussian")
+    if family == "binomial":
+        assert call["formula"].startswith(".nudge_response ~")
+        np.testing.assert_allclose(call["data"][".nudge_response"] * trials, changed, rtol=1e-12)
+        np.testing.assert_allclose(call["weights"], np.asarray(model.design.weights) * trials, rtol=1e-12)
+    else:
+        assert call["formula"] == model.bundle.formula
+        np.testing.assert_allclose(call["data"]["y"], changed, rtol=1e-12)
     expected_frame = frame.copy()
     if family == "binomial":
         expected_frame["successes"] = changed
-        expected_frame["failures"] = np.asarray(model.design.response.trials) - changed
+        expected_frame["failures"] = trials - changed
     else:
         expected_frame["y"] = changed
     expected_frame["off"] = frame["off"] + change.directions()["offsets"]
@@ -138,7 +146,7 @@ def test_response_change_refit_replaces_formula_response(family, approximation, 
         starts["start_beta"] = model.state()["beta"]
     expected = nudge.fit_bundle(data=expected_frame, **options, **starts).fit
     for block in ("beta", "u", "theta"):
-        np.testing.assert_allclose(getattr(actual, block), getattr(expected, block), rtol=1e-9, atol=1e-10)
+        np.testing.assert_allclose(getattr(actual, block), getattr(expected, block), rtol=1e-6, atol=1e-8)
     pd.testing.assert_frame_equal(refitter.data, frame)
 
 

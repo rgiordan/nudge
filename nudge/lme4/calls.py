@@ -82,8 +82,13 @@ def _fit_lme4_raw(
     start_theta: ArrayLike | None = None,
     start_beta: ArrayLike | None = None,
     n_agq: int | None = None,
+    continuous_family: bool = False,
 ) -> RS4:
-    """Fit normalized options and converted R data; return the owned R fit."""
+    """Fit normalized options and converted R data; return the owned R fit.
+
+    ``continuous_family`` fits binomial/Poisson with a likelihood that extends
+    smoothly to non-integer counts (see ``_continuous_family``).
+    """
     if start_beta is not None and (family == "gaussian" or n_agq != 1):
         raise ValueError("start_beta is available only for non-Gaussian n_agq=1 fits.")
     lme4 = _get_lme4()
@@ -102,10 +107,46 @@ def _fit_lme4_raw(
     if family == "gaussian":
         return lme4.lmer(r_formula, REML=False, **fit_kwargs)
     stats = _get_stats()
-    if family == "binomial":
+    if continuous_family:
+        r_family = _continuous_family(family)
+    elif family == "binomial":
         r_family = stats.binomial()
     elif family == "poisson":
         r_family = stats.poisson()
     else:
         raise ValueError(f"Unsupported family: {family}")
     return lme4.glmer(r_formula, family=r_family, nAGQ=n_agq, **fit_kwargs)
+
+
+_CONTINUOUS_FAMILY = """
+function(name) {
+  if (name == "poisson") {
+    fam <- stats::poisson()
+    fam$aic <- function(y, n, mu, wt, dev) -2 * sum((y * log(mu) - mu - lgamma(y + 1)) * wt)
+  } else {
+    fam <- stats::binomial()
+    fam$aic <- function(y, n, mu, wt, dev) {
+      m <- if (any(n > 1)) n else wt
+      -2 * sum(ifelse(m > 0, wt / m, 0) * (lgamma(m + 1) - lgamma(m * y + 1) - lgamma(m * (1 - y) + 1)
+                                            + m * y * log(mu) + m * (1 - y) * log1p(-mu)))
+    }
+  }
+  fam$family <- paste0(name, "_continuous")
+  fam
+}
+"""
+
+
+def _continuous_family(family: str) -> ro.ListVector:
+    """Binomial/Poisson family whose aic uses lgamma instead of integer densities.
+
+    lme4's Laplace objective adds the family aic. For the standard families it
+    uses compiled dpois/dbinom, which are -Inf (Poisson) or rounded (binomial)
+    at non-integer counts, so fits with changed responses stall or optimize an
+    inconsistent objective. The renamed family makes lme4 call this aic. It
+    differs from the standard one only by terms constant in the parameters at
+    integer counts. glmer accepts only vector responses for it.
+    """
+    if family not in ("binomial", "poisson"):
+        raise ValueError(f"Unsupported family: {family}")
+    return ro.r(_CONTINUOUS_FAMILY)(family)
