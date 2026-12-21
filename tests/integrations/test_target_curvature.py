@@ -37,7 +37,7 @@ def test_norm_curvature_across_batches(monkeypatch):
     monkeypatch.setattr(derivatives, "linearize_offsets", lambda *args:
                         pytest.fail("weight-only compiled query differentiated offsets"))
     target = model.custom_target(
-        lambda beta, u, theta, b, w, o: jnp.linalg.norm(theta), label="norm")
+        lambda v: jnp.linalg.norm(v["theta"]), label="norm")
     prepared_target = target._derivatives
     traced_adjoint = jax.jit(lambda multiplier: prepared_target.adjoint * multiplier)(1.)
     assert not isinstance(prepared_target.adjoint, jax.core.Tracer)
@@ -52,7 +52,7 @@ def test_norm_curvature_across_batches(monkeypatch):
     np.testing.assert_allclose(second, expected, rtol=1e-8, atol=1e-10)
 
     general = target + model.custom_target(
-        lambda beta, u, theta, b, w, o: .1 * jnp.dot(b, b) + w[0]**2 + w[0]*o[1],
+        lambda v: .1 * jnp.dot(v["b"], v["b"]) + v["weights"][0]**2 + v["weights"][0]*v["offsets"][1],
         label="mode and direct input terms")
     b0 = model.state()["b"]
     b1, b2 = public.first.b, public.second.b

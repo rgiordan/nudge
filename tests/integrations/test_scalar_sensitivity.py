@@ -16,7 +16,7 @@ def test_binomial_nagq0_scalar_adjoint_and_combined_direction_match_series(monke
 
     model, _, _ = make_higher_order_model("binomial", 0)
     target = (composed_target(model) + model.custom_target(
-        lambda beta, u, theta, b, w, o: .1 * jnp.dot(b, b), label="mode norm",
+        lambda v: .1 * jnp.dot(v["b"], v["b"]), label="mode norm",
     )).named("exp+log+direct inputs+mode norm")
     dw, do, change = joint_path(model)
 

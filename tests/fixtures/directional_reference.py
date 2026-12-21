@@ -247,7 +247,8 @@ def polynomial_root(initial, w, o, data, *, residual_level=None):
     raise AssertionError('Independent 60-digit polynomial root did not converge.')
 
 
-def derivative_reference(model, dw, do, order=7):
+def derivative_reference(model, dw, do, order=7, dy=None):
+    """Derivatives along weights, offsets and optional responses (binomial: successes)."""
     data = reference_inputs(model)
     fitted = model.bundle.fit
     coordinates = np.concatenate((fitted.beta, fitted.u, fitted.theta))
@@ -256,15 +257,21 @@ def derivative_reference(model, dw, do, order=7):
         Psi = [Polynomial(value, order) for value in coordinates]
         w = [Polynomial([value, delta], order) for value, delta in zip(data['w'], dw, strict=True)]
         o = [Polynomial([value, delta], order) for value, delta in zip(data['o'], do, strict=True)]
+        baseline_data = data
+        if dy is not None:
+            # Reference responses are per trial; public response directions count successes.
+            trials = data.get('trials', np.ones(len(data['y'])))
+            data = dict(data, y=[Polynomial([value, delta / scale], order) for value, delta, scale
+                                 in zip(data['y'], dy, np.where(trials > 0, trials, 1.), strict=True)])
         # Imported fits are approximate roots. Match their exact point for the
         # derivative comparison and report the discrepancy to an actual root.
-        baseline_values = equations(Psi, [Polynomial(v, order) for v in data['w']],
-                                    [Polynomial(v, order) for v in data['o']], data)
+        baseline_values = equations(Psi, [Polynomial(v, order) for v in baseline_data['w']],
+                                    [Polynomial(v, order) for v in baseline_data['o']], baseline_data)
         levels = [Polynomial(value.c[0], order) for value in baseline_values]
         solution = polynomial_root(Psi, w, o, data, residual_level=levels)
         zero_order = [Polynomial(v, 0) for v in coordinates]
-        exact_root = polynomial_root(zero_order, [Polynomial(v, 0) for v in data['w']],
-                                     [Polynomial(v, 0) for v in data['o']], data)
+        exact_root = polynomial_root(zero_order, [Polynomial(v, 0) for v in baseline_data['w']],
+                                     [Polynomial(v, 0) for v in baseline_data['o']], baseline_data)
         if data.get('structure') == 'correlated':
             betas, u, thetas = solution[:2], solution[2:-3], solution[-3:]
             beta, theta = betas[0], thetas[0]

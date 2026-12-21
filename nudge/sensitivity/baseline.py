@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from functools import cached_property, partial
 from typing import cast
@@ -19,6 +19,7 @@ from nudge.fitted.family import GLMMFamily
 from nudge.fitted.state import FittedState
 from nudge.sensitivity.estimating_equations import inner_equations, outer_equation
 from nudge.sensitivity.implicit_derivatives import ResidualDerivative
+from nudge.sensitivity.inputs import complete_inputs
 from nudge.sensitivity.likelihood import likelihood_weights
 from nudge.sensitivity.linear_solve import InnerSystem
 from nudge.sensitivity.random_effect_precision import solve_hu
@@ -69,37 +70,37 @@ class FittedBaseline:
     def outer_hessian(self) -> jax.Array:
         return self.outer.profile_cholesky @ self.outer.profile_cholesky.T
 
-    def equations(self, Psi: jax.Array, weights: jax.Array, offsets: jax.Array) -> jax.Array:
-        """Evaluate G in inner/outer row order for Psi=(beta,u,theta)."""
-        return estimating_equations.fitted_equations(
-            Psi, weights, offsets, self.snapshot,
-        )
+    def equations(self, Psi: jax.Array, inputs: Mapping[str, jax.Array]) -> jax.Array:
+        """Evaluate G in inner/outer row order for Psi=(beta,u,theta) and named inputs."""
+        return estimating_equations.fitted_equations(Psi, inputs, self.snapshot)
 
     solve = linear_solve.solve
     solve_transpose = linear_solve.solve_transpose
 
     def directional_derivatives(
         self,
-        weights: ArrayLike,
-        offsets: ArrayLike,
+        directions: Mapping[str, ArrayLike],
         *,
         order: int,
     ) -> jax.Array:
+        """Derivatives along additive input directions; omitted inputs stay fixed."""
+        complete = complete_inputs({name: jnp.asarray(value, dtype=jnp.float64)
+                                    for name, value in directions.items()},
+                                   self.snapshot.design.offset)
         return implicit_derivatives.directional_derivatives(
             self.equations, self.solve, self.snapshot.point,
-            jnp.asarray(weights), jnp.asarray(offsets), order=order,
-            kernels=self._directional_kernels,
+            complete, order=order, kernels=self._directional_kernels,
         )
 
     _equation_diagnostics = cached_property(equation_diagnostics)
 
     @cached_property
     def _input_partials(self) -> Callable[..., jax.Array]:
-        return jax.jit(partial(derivatives.input_partials, self))
+        return jax.jit(partial(derivatives.input_partials, self), static_argnames=("index_input",))
 
     @cached_property
     def _input_transpose(self) -> Callable[..., jax.Array]:
-        return jax.jit(partial(derivatives.transpose_inputs, self), static_argnames=("offset",))
+        return jax.jit(partial(derivatives.transpose_inputs, self), static_argnames=("input",))
 
     @cached_property
     def _first_order_response(self) -> Callable[..., tuple[jax.Array, jax.Array | None]]:

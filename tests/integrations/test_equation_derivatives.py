@@ -30,21 +30,26 @@ def test_compiled_first_order_batches_match_dense_equations(model):
     # Query offsets first: baseline caches must remain concrete across traces.
     offsets = nudge.compute_offset_sensitivity(prepared, indices=rows)
     snapshot = prepared._baseline.snapshot
-    assert all(not isinstance(value, jax.core.Tracer) for value in snapshot.point)
-    Psi, weights, offset = snapshot.point
+    Psi, inputs = snapshot.point
+    assert all(not isinstance(value, jax.core.Tracer) for value in (Psi, *inputs.values()))
+    assert list(inputs) == ["weights", "offsets", "responses"]
+    weights, offset, responses = inputs["weights"], inputs["offsets"], inputs["responses"]
     reference, modes = dense_offset_equation(prepared)
+    np.testing.assert_allclose(responses, reference.responses, rtol=1e-12, atol=1e-12)
     inner_size = prepared.design.q if snapshot.outer_includes_beta else prepared.design.p + prepared.design.q
     scale = jnp.concatenate((jnp.full(inner_size, .5), jnp.ones(Psi.size - inner_size)))
 
-    def equation(state, weights, offset):
-        return scale * reference(state, offset, weights=weights)
+    def equation(state, weights, offset, responses):
+        return scale * reference(state, offset, weights=weights, responses=responses)
 
-    point = (Psi, weights, offset)
+    point = (Psi, weights, offset, responses)
     matrix = np.asarray(jax.jacfwd(equation, 0)(*point))
     p, q, n = prepared.design.p, prepared.design.q, prepared.design.n_obs
 
-    def check(result, dw, do):
-        partial = jax.vmap(lambda w, o: jax.jvp(equation, point, (jnp.zeros_like(Psi), w, o))[1])(dw, do).T
+    def check(result, dw, do, dy=None):
+        dy = jnp.zeros_like(dw) if dy is None else dy
+        partial = jax.vmap(lambda w, o, y: jax.jvp(equation, point, (jnp.zeros_like(Psi), w, o, y))[1])(
+            dw, do, dy).T
         response = jnp.asarray(np.linalg.solve(matrix, -np.asarray(partial)))
         b = jax.vmap(lambda value: jax.jvp(modes, (Psi,), (value,))[1])(response.T)
         for name, expected in (("beta", response[:p].T), ("u", response[p:p + q].T),
@@ -56,6 +61,10 @@ def test_compiled_first_order_batches_match_dense_equations(model):
     basis = jnp.eye(n)[rows]
     check(offsets, jnp.zeros_like(basis), basis)
     check(prepared.sensitivity(rows=rows, wrt="offsets"), jnp.zeros_like(basis), basis)
+    for result in (nudge.compute_response_sensitivity(prepared, indices=rows),
+                   prepared.sensitivity(rows=rows, wrt="responses")):
+        np.testing.assert_array_equal(result.indices, rows)
+        check(result, jnp.zeros_like(basis), jnp.zeros_like(basis), basis)
     for selected in (rows, np.array([9, 2, 6, 4, 10, 6], dtype=np.int32), np.arange(5, dtype=np.int32)):
         result = nudge.compute_casewise_sensitivity(prepared, selected)
         np.testing.assert_array_equal(result.indices, selected)
@@ -72,13 +81,18 @@ def test_compiled_first_order_batches_match_dense_equations(model):
         check(nudge.compute_offset_sensitivity(prepared, directions=moving), zeros, moving)
         check(prepared.sensitivity(directions=moving), moving, zeros)
         check(prepared.sensitivity(directions=moving, wrt="offsets"), zeros, moving)
+        check(nudge.compute_response_sensitivity(prepared, directions=moving), zeros, zeros, moving)
+        check(prepared.sensitivity(directions=moving, wrt="responses"), zeros, zeros, moving)
 
-    target = prepared.custom_target(lambda beta, u, theta, b, w, o: beta[0] + .1 * jnp.sum(b) + w[0] * o[1], label="state and inputs")
-    def output(state, w, o):
-        return state[0] + .1 * jnp.sum(modes(state)) + w[0] * o[1]
-    gradients = jax.grad(output, argnums=(0, 1, 2))(*point)
+    target = prepared.custom_target(
+        lambda v: v["beta"][0] + .1 * jnp.sum(v["b"]) + v["weights"][0] * v["offsets"][1]
+        + .2 * v["responses"][2] * v["offsets"][0],
+        label="state and inputs")
+    def output(state, w, o, y):
+        return state[0] + .1 * jnp.sum(modes(state)) + w[0] * o[1] + .2 * y[2] * o[0]
+    gradients = jax.grad(output, argnums=(0, 1, 2, 3))(*point)
     ordering = np.concatenate((np.arange(n - 1, -1, -1), [3, 1, 3]))
-    for wrt, argument in (("weights", 1), ("offsets", 2)):
+    for wrt, argument in (("weights", 1), ("offsets", 2), ("responses", 3)):
         partial = np.asarray(jax.jacfwd(equation, argument)(*point))
         expected = np.asarray(gradients[argument]) - np.asarray(gradients[0]) @ np.linalg.solve(matrix, partial)
         all_rows = prepared.sensitivity(target=target, wrt=wrt)
@@ -94,38 +108,43 @@ def test_compiled_first_order_batches_match_dense_equations(model):
         np.testing.assert_allclose(subset, expected[rows], rtol=3e-5, atol=3e-7)
 
 
-def _assert_second_order_matches_dense(prepared, dw, do, ew=None, eo=None, *, check_contract=False):
+def _assert_second_order_matches_dense(prepared, dw, do, ew=None, eo=None, *, dy=None, ey=None,
+                                       check_contract=False):
     snap = prepared._baseline.snapshot
     p, q = int(snap.state.beta.size), int(snap.state.u.size)
     state = jnp.concatenate([snap.state.beta, snap.state.u, jnp.asarray(prepared.theta)])
     weights, offsets = jnp.asarray(snap.design.weights), jnp.asarray(snap.design.offset)
-    point = (state, weights, offsets)
+    responses = snap.point[1]["responses"]
+    point = (state, weights, offsets, responses)
     dw, do = jnp.asarray(dw), jnp.asarray(do)
-    same = ew is None and eo is None
+    dy = jnp.zeros_like(dw) if dy is None else jnp.asarray(dy)
+    same = ew is None and eo is None and ey is None
     if same:
-        ew, eo = dw, do
+        ew, eo, ey = dw, do, dy
     else:
         ew = jnp.zeros_like(dw) if ew is None else jnp.asarray(ew)
         eo = jnp.zeros_like(do) if eo is None else jnp.asarray(eo)
+        ey = jnp.zeros_like(dw) if ey is None else jnp.asarray(ey)
     reference, random_effects = dense_offset_equation(prepared)
     inner_dim = q if snap.family.name != "gaussian" and snap.n_agq == 1 else p + q
     # Reference inner rows use D_a; production uses D_a / 2.
     row_scale = jnp.concatenate([
         jnp.full((inner_dim,), 0.5), jnp.ones((state.size - inner_dim,))
     ])
-    def G(Psi, w, o):
-        return row_scale * reference(Psi, o, weights=w)
+    def G(Psi, w, o, y):
+        return row_scale * reference(Psi, o, weights=w, responses=y)
 
     A = np.asarray(jax.jacfwd(G, 0)(*point))
     if check_contract:
-        actual_G = prepared._baseline.equations
+        def actual_G(Psi, w, o, y):
+            return prepared._baseline.equations(Psi, {"weights": w, "offsets": o, "responses": y})
         check_solves = snap.family.name == "gaussian" or (snap.family.name == "binomial" and snap.n_agq == 1)
         np.testing.assert_allclose(actual_G(*point), G(*point),
                                    rtol=2e-9 if check_solves else 3e-5,
                                    atol=2e-10 if check_solves else 3e-7)
         np.testing.assert_allclose(jax.jacfwd(actual_G, 0)(*point), A, rtol=3e-5, atol=3e-7)
-        for wd, od in ((dw, do), (ew, eo)):
-            tangents = (jnp.zeros_like(state), wd[0], od[0])
+        for wd, od, yd in ((dw, do, dy), (ew, eo, ey)):
+            tangents = (jnp.zeros_like(state), wd[0], od[0], yd[0])
             np.testing.assert_allclose(jax.jvp(actual_G, point, tangents)[1],
                                        jax.jvp(G, point, tangents)[1], rtol=3e-5, atol=3e-7)
         if check_solves:
@@ -140,22 +159,23 @@ def _assert_second_order_matches_dense(prepared, dw, do, ew=None, eo=None, *, ch
             assert prepared._baseline.solve(np.empty((state.size, 0))).shape == (state.size, 0)
             assert prepared._baseline.solve_transpose(np.empty((state.size, 0))).shape == (state.size, 0)
 
-    def first(wd, od):
-        rhs = jax.vmap(lambda x, y: jax.jvp(
-            G, point, (jnp.zeros_like(state), x, y)
-        )[1])(wd, od).T
+    def first(wd, od, yd=None):
+        yd = jnp.zeros_like(wd) if yd is None else yd
+        rhs = jax.vmap(lambda x, z, r: jax.jvp(
+            G, point, (jnp.zeros_like(state), x, z, r)
+        )[1])(wd, od, yd).T
         return jnp.asarray(np.linalg.solve(A, -np.asarray(rhs)))
-    s = first(dw, do)
-    t = s if same else first(ew, eo)
-    def mixed_rhs(sv, wv, ov, tv, wz, oz, *, equation=G):
-        def along(Psi, w, o):
-            return jax.jvp(equation, (Psi, w, o), (sv, wv, ov))[1]
-        return jax.jvp(along, point, (tv, wz, oz))[1]
-    rhs = jax.vmap(mixed_rhs)(s.T, dw, do, t.T, ew, eo).T
+    s = first(dw, do, dy)
+    t = s if same else first(ew, eo, ey)
+    def mixed_rhs(sv, wv, ov, yv, tv, wz, oz, yz, *, equation=G):
+        def along(Psi, w, o, y):
+            return jax.jvp(equation, (Psi, w, o, y), (sv, wv, ov, yv))[1]
+        return jax.jvp(along, point, (tv, wz, oz, yz))[1]
+    rhs = jax.vmap(mixed_rhs)(s.T, dw, do, dy, t.T, ew, eo, ey).T
     mixed = jnp.asarray(np.linalg.solve(A, -np.asarray(rhs)))
     if check_contract:
-        actual_rhs = jax.vmap(lambda sv, wv, ov, tv, wz, oz:
-            mixed_rhs(sv, wv, ov, tv, wz, oz, equation=actual_G))(s.T, dw, do, t.T, ew, eo).T
+        actual_rhs = jax.vmap(lambda *args:
+            mixed_rhs(*args, equation=actual_G))(s.T, dw, do, dy, t.T, ew, eo, ey).T
         np.testing.assert_allclose(actual_rhs, rhs, rtol=3e-5, atol=3e-7)
 
 
@@ -171,9 +191,10 @@ def _assert_second_order_matches_dense(prepared, dw, do, ew=None, eo=None, *, ch
         jax.vmap(b_second)(s.T, t.T, mixed.T),
     )
     actual = nudge.compute_second_order_sensitivity(
-        prepared, weight_directions=dw, offset_directions=do,
+        prepared, weight_directions=dw, offset_directions=do, response_directions=dy,
         other_weight_directions=None if same else ew,
         other_offset_directions=None if same else eo,
+        other_response_directions=None if same else ey,
     )
     assert (actual.other_first is actual.first) == same
     for label, got, want, want_b in zip(
@@ -224,13 +245,14 @@ def test_change_batches_match_dense_equations(family, approximation):
     original, _, _ = make_higher_order_model(family, approximation)
     prepared = nudge.prepare_sensitivity_model(bundle=original.bundle,
         settings=replace(original.settings, first_order_batch_size=2, second_order_batch_size=2))
-    joint = prepared.change(weight_deltas={2: -.03}, offset_deltas={3: .04})
+    joint = prepared.change(weight_deltas={2: -.03}, offset_deltas={3: .04}, response_deltas={6: .2})
     changes = [prepared.weight_change(rows=[0, 5], keep=.8),
                prepared.offset_change(rows=[1, 9], add=.05), joint,
-               prepared.offset_change(rows=[0], add=0.), joint]
-    packed = np.asarray([change.directions() for change in changes])
-    dw, do = packed[:, 0], packed[:, 1]
-    expected = _assert_second_order_matches_dense(prepared, dw, do)
+               prepared.offset_change(rows=[0], add=0.), joint,
+               prepared.response_change(rows=[4, 7], add=-.3)]
+    packed = [change.directions() for change in changes]
+    dw, do, dy = (np.asarray([value[name] for value in packed]) for name in ("weights", "offsets", "responses"))
+    expected = _assert_second_order_matches_dense(prepared, dw, do, dy=dy)
     first = nudge.compute_directional_sensitivity(prepared, changes=changes)
     actual = nudge.compute_second_order_sensitivity(prepared, changes=changes)
     assert actual.other_first is actual.first
@@ -240,7 +262,7 @@ def test_change_batches_match_dense_equations(family, approximation):
             np.testing.assert_allclose(getattr(getattr(actual, part), name),
                                        getattr(getattr(expected, part), name), rtol=3e-5, atol=3e-7)
     other = .6 * dw
-    expected = _assert_second_order_matches_dense(prepared, dw, do, eo=other)
+    expected = _assert_second_order_matches_dense(prepared, dw, do, eo=other, dy=dy)
     actual = nudge.compute_second_order_sensitivity(prepared, changes=changes,
         other_weight_directions=np.zeros_like(dw), other_offset_directions=other)
     assert actual.other_first is not actual.first
@@ -287,10 +309,12 @@ def test_second_order_equations_and_dense_outputs(model):
     for value in (weight_left, offset_left, weight_right, offset_right):
         value[1] = 0.
         value[-1] = value[0]
+    response_left, response_right = .5 * weight_right, .4 * offset_left
     _assert_second_order_matches_dense(
-        prepared, weight_left, offset_left, weight_right, offset_right, check_contract=True,
+        prepared, weight_left, offset_left, weight_right, offset_right,
+        dy=response_left, ey=response_right, check_contract=True,
     )
-    _assert_second_order_matches_dense(prepared, weight_left, offset_left)
+    _assert_second_order_matches_dense(prepared, weight_left, offset_left, dy=response_left)
 
 
 def test_second_order_binomial_proportion_offsets():
@@ -301,14 +325,14 @@ def test_second_order_binomial_proportion_offsets():
     d = .08 * np.sin(2 * np.arange(n) + .4)[None, :]
     _assert_second_order_matches_dense(prepared, z, b, eo=d)
     changes = [prepared.change(offset_deltas=b[0]), prepared.offset_change(rows=[1], add=.03)]
-    target = prepared.custom_target(lambda beta, u, theta, modes, w, o: jnp.exp(beta[0]) + o[1]**2,
+    target = prepared.custom_target(lambda v: jnp.exp(v["beta"][0]) + v["offsets"][1]**2,
                                    label='offset target')
     first, second = nudge.TargetCurvature(prepared, target, batch_size=2).evaluate(changes=changes)
     expected = [prepared.curvature(change, target=target).iloc[0] for change in changes]
     np.testing.assert_allclose(first, [row.first_derivative for row in expected], rtol=3e-5, atol=3e-7)
     np.testing.assert_allclose(second, [row.mixed_second_derivative for row in expected], rtol=3e-5, atol=3e-7)
     response = nudge.compute_directional_sensitivity(prepared, changes=changes)
-    offsets = nudge.compute_offset_sensitivity(prepared, directions=np.asarray([c.directions()[1] for c in changes]))
+    offsets = nudge.compute_offset_sensitivity(prepared, directions=np.asarray([c.directions()["offsets"] for c in changes]))
     for name in ('beta', 'u', 'theta', 'b'):
         np.testing.assert_allclose(getattr(response, name), getattr(offsets, name), rtol=3e-5, atol=3e-7)
     with pytest.raises(ValueError, match="trial-count weights"):

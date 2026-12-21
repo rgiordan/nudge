@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import TypeVar
+from typing import Any, TypeVar
 
 from numpy.typing import NDArray
 import jax
@@ -11,16 +11,18 @@ import jax.numpy as jnp
 import numpy as np
 
 
-PathPoint = tuple[jax.Array, jax.Array, jax.Array]
-ResidualDerivative = Callable[[PathPoint, jax.Array, jax.Array, jax.Array], jax.Array]
+Inputs = dict[str, jax.Array]
+PathPoint = tuple[jax.Array, Inputs]
+"""(Psi, {input name: value}); input directions use the same dict layout."""
+ResidualDerivative = Callable[[PathPoint, jax.Array, Inputs], jax.Array]
 Coefficient = TypeVar("Coefficient", float, jax.Array, NDArray[np.float64])
 
 
 def second_directional(
     function: Callable[..., jax.Array],
-    point: tuple[jax.Array, ...],
-    left: tuple[jax.Array, ...],
-    right: tuple[jax.Array, ...],
+    point: tuple[Any, ...],
+    left: tuple[Any, ...],
+    right: tuple[Any, ...],
 ) -> jax.Array:
     """Evaluate D²function[left, right] with both directional arguments live."""
     def left_action(*args: jax.Array) -> jax.Array:
@@ -74,33 +76,41 @@ def taylor_coefficient(derivative: Coefficient, order: int) -> Coefficient:
     return coefficient
 
 
+def input_path(t: jax.Array, inputs: Inputs, directions: Inputs) -> Inputs:
+    """Linear input path x0 + t dx; inputs without a direction stay fixed."""
+    return {name: value + t * directions[name] if name in directions else value
+            for name, value in inputs.items()}
+
+
+def has_motion(directions: Inputs) -> bool:
+    return any(bool(jnp.any(value)) for value in directions.values())
+
+
 def prepare_residual_derivative(
-    equations: Callable[[jax.Array, jax.Array, jax.Array], jax.Array],
+    equations: Callable[[jax.Array, Inputs], jax.Array],
     order: int,
 ) -> ResidualDerivative:
     """Build a staged kernel whose lifetime belongs to its fitted owner."""
     def evaluate(
         point: PathPoint,
         coefficients: jax.Array,
-        dw: jax.Array,
-        do: jax.Array,
+        directions: Inputs,
     ) -> jax.Array:
-        Psi0, w0, o0 = point
+        Psi0, x0 = point
 
         def residual(t: jax.Array) -> jax.Array:
             Psi = polynomial_path(t, Psi0, coefficients)
-            return equations(Psi, w0 + t * dw, o0 + t * do)
+            return equations(Psi, input_path(t, x0, directions))
 
         return derivative_at_zero(residual, order)
     return jax.jit(evaluate)
 
 
 def directional_derivatives(
-    equations: Callable[[jax.Array, jax.Array, jax.Array], jax.Array],
+    equations: Callable[[jax.Array, Inputs], jax.Array],
     solve: Callable[[jax.Array], jax.Array],
     point: PathPoint,
-    dw: jax.Array,
-    do: jax.Array,
+    directions: Inputs,
     *,
     order: int,
     kernels: dict[int, ResidualDerivative] | None = None,
@@ -109,8 +119,8 @@ def directional_derivatives(
 
     G_Psi Psi_k = -d^k G(Psi_<k(t), x(t))/dt^k; only the polynomial uses Psi_k/k!.
     """
-    Psi0, w0, o0 = point
-    if not bool(jnp.any(dw)) and not bool(jnp.any(do)):
+    Psi0 = point[0]
+    if not has_motion(directions):
         return jnp.zeros((order, Psi0.size), dtype=jnp.float64)
     kernels = {} if kernels is None else kernels
     derivatives: list[jax.Array]
@@ -121,7 +131,7 @@ def directional_derivatives(
                  jnp.zeros((0, Psi0.size), dtype=jnp.float64))
         if k not in kernels:
             kernels[k] = prepare_residual_derivative(equations, k)
-        rhs = kernels[k]((Psi0, w0, o0), known, dw, do)
+        rhs = kernels[k](point, known, directions)
         if not bool(jnp.all(jnp.isfinite(rhs))):
             raise ValueError(f"Non-finite fitted-equation directional derivative at order {k}.")
         derivative = solve(-rhs)
@@ -133,18 +143,17 @@ def directional_derivatives(
 
 
 def project_path(
-    function: Callable[[jax.Array, jax.Array, jax.Array], jax.Array],
+    function: Callable[[jax.Array, Inputs], jax.Array],
     point: PathPoint,
     coefficients: jax.Array,
-    dw: jax.Array,
-    do: jax.Array,
+    directions: Inputs,
 ) -> jax.Array:
     """Differentiate through the supplied state path's order, including inputs."""
-    Psi0, w0, o0 = point
+    Psi0, x0 = point
 
     def composed(t: jax.Array) -> jax.Array:
         Psi = polynomial_path(t, Psi0, coefficients)
-        return function(Psi, w0 + t * dw, o0 + t * do)
+        return function(Psi, input_path(t, x0, directions))
 
     derivative: Callable[[jax.Array], jax.Array] = composed
     values = []

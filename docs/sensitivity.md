@@ -120,11 +120,11 @@ Arrays, booleans, complex constants, NumPy ufunc calls, and targets from another
 model are unsupported operands. Use `float(value)` to freeze a scalar array
 as a constant.
 
-Use `custom_target` for full parameter arrays or direct weight/offset dependence.
+Use `custom_target` for full parameter arrays or direct weight, offset or response dependence.
 
 ```python
 squared_days = model.custom_target(
-    lambda beta, u, theta, b, weights, offsets: beta[1] ** 2,
+    lambda v: v["beta"][1] ** 2,
     label="Squared Days coefficient",  # beta[1] is Days in this specific fit.
 )
 print(model.effect(change, target=squared_days, order=2).to_string(index=False))
@@ -183,6 +183,30 @@ change = model.offset_change(rows=[0, 2], add=0.1)
 print(model.sensitivity(target=target, rows=[0, 2], wrt="offsets"))
 print(model.effect(change, target=target))
 ```
+
+## Response sensitivity
+
+`wrt="responses"` differentiates with respect to the model-frame response, the
+left-hand side after formula transformations: for `log(Reaction) ~ ...` it is
+log Reaction. Binomial responses are differentiated per success with each row's
+trials fixed, whether the fit used `cbind(successes, failures)`, 0/1 outcomes or
+proportions with trial weights. Weights and offsets stay fixed.
+
+```python
+change = model.response_change(rows=[0, 2], add=1.0)
+print(model.sensitivity(target=target, rows=[0, 2], wrt="responses"))
+print(model.effect(change, target=target, order=2))
+```
+
+Binomial and Poisson responses are counts, but all three supported families
+use canonical links, so the fitted equations are defined for any real response.
+A response derivative is the local linearization of those equations; for
+example, the first-order effect of one more Poisson count in a row. Response
+changes need only finite endpoints, and they are not checked against the
+family's support. Derivatives keep the baseline working-residual mask fixed,
+as for weights and offsets. Targets such as `residual_sd`, and Gaussian `sd`
+and `variance`, depend directly on the response; that direct term is included.
+`custom_target` callbacks read the response as `v["responses"]`.
 
 ## Mixed second-order sensitivity
 

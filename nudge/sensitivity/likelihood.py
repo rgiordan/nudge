@@ -62,9 +62,21 @@ def guarded_mean(
     raise ValueError(f"Unsupported family: {family}")
 
 
-def row_loglikelihood_from_mean(mu: jax.Array, snapshot: FittedSnapshot) -> jax.Array:
-    """Likelihood per effective trial/weight; response constants stay fixed."""
-    y = snapshot.design.response.y
+def _response(snapshot: FittedSnapshot, response: jax.Array | None) -> jax.Array:
+    """Return the live normalized response, or the fitted one when omitted."""
+    return snapshot.design.response.y if response is None else response
+
+
+def row_loglikelihood_from_mean(
+    mu: jax.Array,
+    snapshot: FittedSnapshot,
+    response: jax.Array | None = None,
+) -> jax.Array:
+    """Likelihood per effective trial/weight; response constants stay fixed.
+
+    ``response`` is the normalized (per-trial) response; omitted uses the fit's.
+    """
+    y = _response(snapshot, response)
     constant = snapshot.design.response.likelihood_constant
     if snapshot.family.name == "binomial":
         mu = jnp.clip(mu, snapshot.settings.binomial_mean_margin, 1 - snapshot.settings.binomial_mean_margin)
@@ -75,7 +87,12 @@ def row_loglikelihood_from_mean(mu: jax.Array, snapshot: FittedSnapshot) -> jax.
     raise ValueError("Gaussian likelihood requires profiled scale assembly.")
 
 
-def likelihood_score(eta: jax.Array, weights_raw: jax.Array, snapshot: FittedSnapshot) -> jax.Array:
+def likelihood_score(
+    eta: jax.Array,
+    weights_raw: jax.Array,
+    snapshot: FittedSnapshot,
+    response: jax.Array | None = None,
+) -> jax.Array:
     """Weighted row likelihood derivative in eta, including both mean guards.
 
     Vector JVPs use the existing row formulas. Explicit design-transpose
@@ -83,10 +100,10 @@ def likelihood_score(eta: jax.Array, weights_raw: jax.Array, snapshot: FittedSna
     every nested fitted-equation derivative.
     """
     if snapshot.family.name == "gaussian":
-        return weights_raw * (snapshot.design.response.y - eta)
+        return weights_raw * (_response(snapshot, response) - eta)
     def row_value(value: jax.Array) -> jax.Array:
         mu = guarded_mean(snapshot.family.name, value, settings=snapshot.settings)
-        return row_loglikelihood_from_mean(mu, snapshot)
+        return row_loglikelihood_from_mean(mu, snapshot, response)
 
     _, score = jax.jvp(row_value, (eta,), (jnp.ones_like(eta),))
     return likelihood_weights(snapshot.design, weights_raw) * score
@@ -111,16 +128,17 @@ def conditional_deviance(
     snapshot: FittedSnapshot,
     *,
     offset: jax.Array,
+    response: jax.Array | None = None,
 ) -> jax.Array:
     """GLMM -2 joint log-likelihood, or Gaussian scale-profiled deviance."""
     eta = linear_predictor(theta_arr, beta_arr, u_arr, offset, snapshot)
     mu = guarded_mean(snapshot.family.name, eta, settings=snapshot.settings)
     weights = likelihood_weights(snapshot.design, obs_weights_arr)
     if snapshot.family.name == "gaussian":
-        pwrss = jnp.maximum(compute_pwrss(snapshot.design.response.y - mu, weights, u_arr),
+        pwrss = jnp.maximum(compute_pwrss(_response(snapshot, response) - mu, weights, u_arr),
                            snapshot.settings.pwrss_floor)
         return snapshot.design.n_obs * (1 + jnp.log(2 * jnp.pi) + jnp.log(pwrss / snapshot.design.n_obs))
-    return -2 * jnp.sum(weights * row_loglikelihood_from_mean(mu, snapshot)) + jnp.vdot(u_arr, u_arr)
+    return -2 * jnp.sum(weights * row_loglikelihood_from_mean(mu, snapshot, response)) + jnp.vdot(u_arr, u_arr)
 
 
 def scale_variance(
@@ -130,9 +148,10 @@ def scale_variance(
     weights: jax.Array,
     offsets: jax.Array,
     snapshot: FittedSnapshot,
+    response: jax.Array | None = None,
 ) -> jax.Array:
     """Recover Gaussian ML residual variance, or unit GLMM dispersion."""
     if snapshot.family.name != "gaussian":
         return jnp.asarray(1., dtype=jnp.float64)
     eta = linear_predictor(theta, beta, u, offsets, snapshot)
-    return compute_pwrss(snapshot.design.response.y - eta, weights, u) / snapshot.design.n_obs
+    return compute_pwrss(_response(snapshot, response) - eta, weights, u) / snapshot.design.n_obs

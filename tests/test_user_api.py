@@ -22,7 +22,7 @@ import nudge.api.targets as user_api_expressions
 
 def test_casewise_projection_preserves_order_in_bounded_batches(monkeypatch):
     n = 7
-    design = SimpleNamespace(n_obs=n, response=SimpleNamespace(binomial_trials_from_weights=False), p=1, q=0,
+    design = SimpleNamespace(n_obs=n, response=SimpleNamespace(binomial_trials_from_weights=False, y=np.zeros(n), trials=np.ones(n)), p=1, q=0,
                           weights=np.ones(n), offset=np.zeros(n))
     settings = CalculationSettings(first_order_batch_size=3)
     snapshot = FittedSnapshot(FittedState(beta=[2.], u=[], theta=[]), design, None,
@@ -32,15 +32,12 @@ def test_casewise_projection_preserves_order_in_bounded_batches(monkeypatch):
     model = nudge.SensitivityModel(bundle=SimpleNamespace(design=design),
                                    _baseline=FittedBaseline(snapshot, None))
     target = user_api_expressions.Target(model,
-        lambda beta, u, theta, b, w, o: beta[0] + jnp.arange(n) @ (w - 1.), "test output")
+        lambda v: v["beta"][0] + jnp.arange(n) @ (v["weights"] - 1.), "test output")
     batches = []
 
-    def casewise(baseline, indices=None, *, weight_directions=None, offset_directions=None,
-                 offset_indices=None):
+    def casewise(baseline, indices=None, *, index_input="weights", directions=None):
         assert baseline is model._baseline
-        assert weight_directions is None
-        if offset_indices is not None:
-            indices = offset_indices
+        assert directions is None and index_input in ("weights", "offsets")
         jax.debug.callback(lambda rows: batches.append(np.array(rows, copy=True)), indices, ordered=True)
         size = len(indices)
         return -jnp.ones((1, size))
@@ -78,7 +75,7 @@ def test_group_rank_sums_signed_effects_before_sorting(monkeypatch):
     codes = np.array([2, 2, 7, 7, 19, 19])
     model = SimpleNamespace(design=SimpleNamespace(n_obs=6, weights=np.ones(6),
                                                   grouping_factors={"group": codes}, labels=None))
-    target = user_api_expressions.Target(model, lambda *args: args[0][0], "screened output")
+    target = user_api_expressions.Target(model, lambda v: v["beta"][0], "screened output")
     values = (np.arange(6), 2., np.array([2., -2., -1., -1., 1., 1.]))
     monkeypatch.setattr(user_api, "_sensitivity_values", lambda *_args, **_kwargs: values)
 
@@ -94,7 +91,7 @@ def test_curvature_matrix_reuses_bounded_first_responses(monkeypatch):
     n, k = 5, 5
     state = FittedState(beta=np.zeros(1), u=np.zeros(1), theta=np.zeros(1))
     design = SimpleNamespace(n_obs=n, p=1, q=1,
-                          response=SimpleNamespace(binomial_trials_from_weights=False),
+                          response=SimpleNamespace(binomial_trials_from_weights=False, y=np.zeros(n), trials=np.ones(n)),
                           weights=np.ones(n), offset=np.zeros(n))
     design.random_effects = SimpleNamespace(apply_lambda=lambda theta, u: u)
     snapshot = FittedSnapshot(state, design, None, SimpleNamespace(name="gaussian"),
@@ -102,7 +99,7 @@ def test_curvature_matrix_reuses_bounded_first_responses(monkeypatch):
     model = SimpleNamespace(
         _baseline=FittedBaseline(snapshot, None), design=design, _state=state,
     )
-    target = user_api_expressions.Target(model, lambda *args: args[0][0], "beta")
+    target = user_api_expressions.Target(model, lambda v: v["beta"][0], "beta")
     first_sizes = []
     pair_sizes = []
 
@@ -110,9 +107,9 @@ def test_curvature_matrix_reuses_bounded_first_responses(monkeypatch):
         values = jnp.asarray(values)
         return jnp.zeros((3, len(values))).at[0].set(values)
 
-    def first(baseline, *, weight_directions=None, offset_directions=None):
-        values = weight_directions[:, 0]
-        assert offset_directions is None
+    def first(baseline, indices=None, *, index_input="weights", directions=None):
+        assert indices is None and set(directions) == {"weights"}
+        values = directions["weights"][:, 0]
         jax.debug.callback(lambda batch: first_sizes.append(len(batch)), values, ordered=True)
         return blocks(values)
 
@@ -121,7 +118,7 @@ def test_curvature_matrix_reuses_bounded_first_responses(monkeypatch):
     monkeypatch.setattr(projections, 'project_mode_first', lambda *args:
                         pytest.fail("curvature matrix computed separate mode derivatives"))
     monkeypatch.setattr(FittedBaseline, 'equations',
-                        lambda baseline, state, weights, offsets: jnp.array([-.5 * weights[0]**2, 0., 0.]))
+                        lambda baseline, state, inputs: jnp.array([-.5 * inputs["weights"][0]**2, 0., 0.]))
     monkeypatch.setattr(FittedBaseline, 'solve_transpose', lambda baseline, rhs: rhs)
     prepared = target._derivatives
     evaluate = prepared._curvature

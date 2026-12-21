@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from numbers import Integral
 from typing import TYPE_CHECKING, Literal, cast, overload
@@ -24,6 +24,7 @@ from nudge.api.validation import (
     require_model_owner,
 )
 from nudge.sensitivity.implicit_derivatives import taylor_coefficient
+from nudge.sensitivity.inputs import INPUT_NAMES, baseline_inputs, input_spec
 from nudge.sensitivity.target_projection import (
     project_derivative_series,
     target_case_response,
@@ -48,13 +49,13 @@ def evaluate(
 ) -> float:
     """Evaluate a target at baseline or refitted parameters and selected inputs."""
     require_model_owner(model, target, Target)
-    weights, offsets = model.design.weights, model.design.offset
+    inputs: Mapping[str, ArrayLike] = baseline_inputs(model.design)
     if change is not None:
         require_model_owner(model, change, Change)
-        weights, offsets = change.inputs()
+        inputs = change.inputs()
     state = model.fit_state(fit)
-    return float(target._checked_value(state["beta"], state["u"], state["theta"],
-                                       state["b"], weights, offsets))
+    values = {name: state[name] for name in ("beta", "u", "theta", "b")}
+    return float(target._checked_value({**values, **inputs}))
 
 
 @dataclass(frozen=True)
@@ -86,10 +87,10 @@ def _sensitivity_values(
     selected = None if rows is None else _rows(model, rows)
     if selected is not None and not selected.size:
         return selected, None, np.empty(0)
-    if wrt == "weights":
+    if input_spec(wrt).requires_case_weights:
         require_case_weights(model.design)
     derivatives = target._derivatives
-    values = target_case_response(derivatives, selected, offset=wrt == "offsets")
+    values = target_case_response(derivatives, selected, input=wrt)
     require_finite(derivatives.value, values)
     return selected, derivatives.value, np.asarray(values)
 
@@ -99,16 +100,16 @@ def _second_projection(
     output: Target,
     other: Change | None,
 ) -> tuple[float, float, float, float]:
-    dw, do = value.directions()
+    directions = value.directions()
     same = other is None or other is value
     if same:
-        ew, eo = dw, do
+        other_directions = directions
     else:
         assert other is not None
-        ew, eo = other.directions()
+        other_directions = other.directions()
     derivatives = output._derivatives
     first, other_first, mixed = target_mixed_response(
-        derivatives, dw, do, ew, eo, same=same,
+        derivatives, directions, other_directions, same=same,
     )
     require_finite(first, other_first, mixed)
     return derivatives.value, float(first), float(other_first), float(mixed)
@@ -122,11 +123,11 @@ def _compute_directional_series(
     include_b: bool = True,
 ) -> tuple[Array, Array | None, Array | None, float | None]:
     """Compute an already validated path and its requested projections."""
-    dw, do = change.directions()
+    directions = change.directions()
     projected = None if target is None else target._derivatives
     baseline = change._owner._baseline
-    coordinates = baseline.directional_derivatives(dw, do, order=order)
-    b, h = project_derivative_series(baseline, coordinates, dw, do, target=projected,
+    coordinates = baseline.directional_derivatives(directions, order=order)
+    b, h = project_derivative_series(baseline, coordinates, directions, target=projected,
                                      include_b=include_b)
     return coordinates, b, h, None if projected is None else projected.value
 
@@ -208,12 +209,15 @@ def sensitivity(
 ) -> pd.DataFrame | NDArray[np.float64] | CasewiseSensitivity | DirectionalSensitivity:
     """Return a scalar target table, or all four derivative blocks without a target.
 
-    With a target, as_array=True returns only its derivatives in row order.
-    Each selected row gives a separate unit derivative. For joint changes, pass
-    one additive weight or offset direction per row of a (K, N) matrix.
+    wrt names the differentiated input: "weights", "offsets" or "responses"
+    (binomial: per success). With a target, as_array=True returns only its
+    derivatives in row order. Each selected row gives a separate unit
+    derivative. For joint changes, pass one additive direction of the chosen
+    input per row of a (K, N) matrix.
     """
-    if wrt not in ("weights", "offsets"):
-        raise ValueError("wrt must be 'weights' or 'offsets'.")
+    if not isinstance(wrt, str) or wrt not in INPUT_NAMES:
+        supported = ", ".join(repr(name) for name in INPUT_NAMES)
+        raise ValueError(f"wrt must be one of {supported}.")
     if directions is not None and (rows is not None or target is not None):
         raise ValueError("Supply directions without rows or target.")
     if not isinstance(as_array, bool):
@@ -227,6 +231,8 @@ def sensitivity(
             rows = [rows]
         if wrt == "offsets":
             return array_queries.compute_offset_sensitivity(model, indices=rows, directions=directions)
+        if wrt == "responses":
+            return array_queries.compute_response_sensitivity(model, indices=rows, directions=directions)
         if directions is not None:
             return array_queries.compute_directional_sensitivity(model, directions)
         return array_queries.compute_casewise_sensitivity(model, rows)
@@ -344,10 +350,9 @@ def effect(
         baseline, first, _, mixed = _second_projection(change, target, None)
         correction = 0.5 * mixed
     else:
-        dw, do = change.directions()
         derivatives = target._derivatives
         baseline = derivatives.value
-        first = float(target_direction_response(derivatives, dw, do))
+        first = float(target_direction_response(derivatives, change.directions()))
         correction = None
     predicted = first if correction is None else first + correction
     if higher:
@@ -391,21 +396,30 @@ def curvature_matrix(
     *,
     target: Target,
     offset_directions: ArrayLike | None = None,
+    response_directions: ArrayLike | None = None,
 ) -> NDArray[np.float64]:
-    """Return a K-by-K target Hessian for K-by-N direction rows."""
+    """Return a K-by-K target Hessian for K-by-N direction rows.
+
+    Each supplied input contributes one (K, N) array; row k of every array
+    together forms direction k. Omitted inputs do not move.
+    """
     require_model_owner(model, target, Target)
-    if weight_directions is None and offset_directions is None:
-        raise ValueError("Supply weight_directions or offset_directions.")
+    supplied = {"weights": weight_directions, "offsets": offset_directions,
+                "responses": response_directions}
+    if all(value is None for value in supplied.values()):
+        raise ValueError("Supply weight_directions, offset_directions or response_directions.")
     n = model.design.n_obs
-    (weights, offsets), shape = _direction_arrays(
-        (weight_directions, offset_directions), ("weight_directions", "offset_directions"),
+    arrays, shape = _direction_arrays(
+        tuple(supplied.values()), ("weight_directions", "offset_directions", "response_directions"),
         n_observations=n,
     )
     if shape[0] == 0:
         return np.empty((0, 0), dtype=np.float64)
+    components = dict(zip(supplied, arrays, strict=True))
+    weights = components["weights"]
     if weights is not None and np.any(weights):
         require_case_weights(model.design)
     derivatives = target._derivatives
-    matrix = target_curvature_matrix(derivatives, weights, offsets)
+    matrix = target_curvature_matrix(derivatives, components)
     require_finite(matrix)
     return matrix

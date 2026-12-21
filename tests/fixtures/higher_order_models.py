@@ -67,8 +67,19 @@ def joint_path(model):
     return dw, do, change
 
 
+def response_path(model):
+    """A joint path that moves weights, offsets and responses together."""
+    dw, do, _ = joint_path(model)
+    dy = np.zeros(len(dw))
+    dy[2], dy[7], dy[12] = .4, -.25, .3
+    change = model.change(weight_deltas={int(i): float(dw[i]) for i in np.flatnonzero(dw)},
+                          offset_deltas={int(i): float(do[i]) for i in np.flatnonzero(do)},
+                          response_deltas={int(i): float(dy[i]) for i in np.flatnonzero(dy)})
+    return dw, do, dy, change
+
+
 def composed_target(model):
     beta, sd = model.target("fixed", 0), model.target("sd", 0)
-    direct = model.custom_target(lambda beta, u, theta, b, w, o: w[0] * o[1], label="direct inputs")
+    direct = model.custom_target(lambda v: v["weights"][0] * v["offsets"][1], label="direct inputs")
     return model.combine(lambda beta, sd, direct: jnp.exp(beta) + jnp.log(sd) + direct,
                          beta, sd, direct, label="exp(beta)+log(sd)+w[0]o[1]")
